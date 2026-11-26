@@ -597,6 +597,7 @@ function register(ipcMain, shell, dialog) {
     }),
   );
   ipcMain.handle("sftp-connection-status", (_e, id) => sftp.getConnectionStatus(id));
+  ipcMain.handle("sftp-reconnect-session", (_e, sessionId) => sftp.reconnectSession(sessionId));
   ipcMain.handle("sftp-disconnect", (_e, id) => sftp.disconnect(id));
   ipcMain.handle("sftp-disconnect-all", () => sftp.disconnectAll());
   ipcMain.handle("sftp-close-session", (_e, sessionId) => sftp.closeSession(sessionId));

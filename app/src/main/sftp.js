@@ -532,8 +532,12 @@ async function connect(id, progressCb) {
 async function connectSession(sessionId, progressCb) {
   const parsed = sessionManager.parseSessionId(sessionId);
   if (!parsed) return { success: false, message: "Invalid session id" };
-  // Window sessions always get a brand-new transport — never reuse.
-  if (activeConnections[sessionId]) dropActiveConnection(sessionId);
+  // Window sessions always get a brand-new transport — never reuse. Replacing
+  // a live transport also kills its shell, so tell the window to reattach.
+  if (activeConnections[sessionId]) {
+    dropActiveConnection(sessionId);
+    notifyConnectionLost(sessionId, "Reconnecting");
+  }
   return connectInternal(sessionId, parsed.connectionId, progressCb, { allowReuse: false });
 }
 
@@ -594,15 +598,64 @@ async function ensureAiConnection(connectionId, { requireSftp = false, requireSs
   return { success: true, activeId: storageKey, transport: active.type };
 }
 
+// A remote window session that is still registered (its window is open) may
+// be reconnected transparently after its transport dropped. Closed windows
+// remove their session, so they never resurrect a connection.
+function canAutoReconnectSession(id) {
+  return sessionManager.isSessionId(id) && !!sessionManager.get(id);
+}
+
+// Several callers (upload workers, the renderer's reconnect loop, file list
+// refreshes) can notice the same dropped session at once. Share one attempt
+// so they never replace each other's freshly opened transport.
+const sessionReconnects = new Map();
+function reconnectSessionShared(sessionId) {
+  const pending = sessionReconnects.get(sessionId);
+  if (pending) return pending;
+  log.info(`Auto-reconnecting ${sessionId}...`);
+  const request = connectSession(sessionId).finally(() => {
+    if (sessionReconnects.get(sessionId) === request) sessionReconnects.delete(sessionId);
+  });
+  sessionReconnects.set(sessionId, request);
+  return request;
+}
+
 async function ensureConnected(id) {
-  if (!getActive(id)) return { success: false, message: "Not connected" };
+  if (!getActive(id)) {
+    if (sessionReconnects.has(id)) return sessionReconnects.get(id);
+    if (canAutoReconnectSession(id)) return reconnectSessionShared(id);
+    return { success: false, message: "Not connected" };
+  }
   const alive = await pingConnection(id);
   if (alive) return { success: true };
   const connId = connectionIdOf(id, getActive(id));
+  if (sessionManager.isSessionId(id)) {
+    if (!canAutoReconnectSession(id)) {
+      dropActiveConnection(id);
+      return { success: false, message: "Remote session was closed" };
+    }
+    return reconnectSessionShared(id);
+  }
   dropActiveConnection(id);
   log.info(`Auto-reconnecting ${id}...`);
-  if (sessionManager.isSessionId(id)) return connectSession(id);
   return connect(connId);
+}
+
+// Renderer-driven reconnect for a remote window: reuse a healthy transport
+// (an upload may already have reconnected it), otherwise open a new one.
+async function reconnectSession(sessionId) {
+  if (!canAutoReconnectSession(sessionId)) return { success: false, code: "SESSION_CLOSED", message: "Remote session was closed" };
+  const result = await ensureConnected(sessionId);
+  if (!result.success) return result;
+  const ac = getActive(sessionId);
+  return { success: true, sessionId, transport: ac?.type || null, warning: result.warning };
+}
+
+// Tell the session's window that its transport dropped unexpectedly so it can
+// start reconnecting immediately instead of waiting for the next status poll.
+function notifyConnectionLost(storageKey, reason) {
+  if (!sessionManager.isSessionId(storageKey)) return;
+  try { sessionManager.send(storageKey, "sftp-connection-lost", { id: storageKey, reason: String(reason || "Connection closed") }); } catch {}
 }
 
 async function getConnectionStatus(id) {
@@ -666,7 +719,8 @@ async function connectSftp(storageKey, conn, progressCb, connectionId = storageK
       port: conn.port,
       username: conn.username,
       readyTimeout: 30000,
-      keepaliveInterval: 10000,
+      // Detect a dead link in ~15s so terminals can reconnect promptly.
+      keepaliveInterval: 5000,
       keepaliveCountMax: 3,
       // Fall back to keyboard-interactive when the server doesn't accept a
       // plain password auth method (common on stock Ubuntu/Debian PAM setups).
@@ -725,18 +779,22 @@ async function connectSftp(storageKey, conn, progressCb, connectionId = storageK
     client.on("error", (err) => {
       if (isPipeError(err) && activeConnections[storageKey] && activeConnections[storageKey].client === client) {
         dropActiveConnection(storageKey);
+        notifyConnectionLost(storageKey, err.message);
         log.err("SSH connection dropped: " + err.message);
         return;
       }
       log.err("SSH error: " + err.message);
-      if (activeConnections[storageKey] && activeConnections[storageKey].client === client) dropActiveConnection(storageKey);
-      else safeCloseSsh(client);
+      if (activeConnections[storageKey] && activeConnections[storageKey].client === client) {
+        dropActiveConnection(storageKey);
+        notifyConnectionLost(storageKey, err.message);
+      } else safeCloseSsh(client);
       done({ success: false, message: err.message });
     });
 
     client.on("close", () => {
       if (activeConnections[storageKey] && activeConnections[storageKey].client === client) {
         dropActiveConnection(storageKey);
+        notifyConnectionLost(storageKey, "SSH connection closed");
       }
       if (!settled) done({ success: false, message: "SSH connection closed" });
     });
@@ -1211,9 +1269,9 @@ function ensureConnectedShared(id) {
 async function withRetryOnDisconnect(id, job, action) {
   let result = await action();
   let attempt = 0;
-  while (!result.success && isDisconnectError(result.message) && !job.cancelled && attempt < 2) {
+  while (!result.success && isDisconnectError(result.message) && !job.cancelled && attempt < 3) {
     attempt++;
-    await new Promise((r) => setTimeout(r, 500 * attempt));
+    await new Promise((r) => setTimeout(r, 750 * 2 ** (attempt - 1)));
     const recon = await ensureConnectedShared(id);
     if (!recon.success) return { result: { success: false, message: "Connection lost" }, disconnect: true };
     result = await action();
@@ -3179,6 +3237,7 @@ module.exports = {
   deleteConnection,
   connect,
   connectSession,
+  reconnectSession,
   getConnectionStatus,
   resolveActiveConnectionId,
   ensureAiConnection,
@@ -3240,5 +3299,7 @@ module.exports = {
     sshExecText,
     pauseShellOutput,
     ackShellOutputEntry,
+    ensureConnected,
+    reconnectSessionShared,
   },
 };

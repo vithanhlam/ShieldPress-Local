@@ -33,16 +33,9 @@
         api.sftpShellAck(id);
       }
     });
-    api.onSftpShellExit(({ id }) => {
-      if (id === SFTP._activeShellId) {
-        SFTP._xterm?.writeln("\r\n\x1b[33m[SSH session closed]\x1b[0m");
-        SFTP._activeShellId = null;
-        document.getElementById("remote-status")?.querySelector("span")?.style && (document.getElementById("remote-status").innerHTML = '<span style="color:var(--red)"><i class="fas fa-circle" style="font-size:7px"></i> Connection lost</span>');
-        const termStatus = document.getElementById("sftp-term-os");
-        if (termStatus) { termStatus.style.color = "var(--red)"; termStatus.innerHTML = '<i class="fas fa-circle" style="font-size:7px"></i> Disconnected'; }
-      }
-    });
+    api.onSftpShellExit(({ id }) => SFTP._onShellExit(id));
   }
+  SFTP._bindSessionReconnect();
 
   const conns = await api.sftpGetConnections();
   SFTP._connections = conns.connections || [];
@@ -52,29 +45,24 @@
     return;
   }
 
-  const setStatus = (state, transport) => {
-    const connected = state === "connected";
-    const color = connected ? "var(--green)" : state === "checking" ? "var(--yellow)" : "var(--red)";
-    const label = connected
-      ? (transport === "ssh" ? "SSH connected · SFTP unavailable" : `${kind === "ftp" ? "FTP" : kind === "terminal" ? "SSH" : "SFTP"} connected`)
-      : state === "checking" ? "Checking connection…" : "Connection lost";
-    status.innerHTML = `<span style="color:${color}"><i class="fas fa-circle" style="font-size:7px"></i> ${label}</span>`;
-    const termStatus = document.getElementById("sftp-term-os");
-    if (termStatus) {
-      termStatus.style.color = color;
-      termStatus.innerHTML = `<i class="fas fa-circle" style="font-size:7px"></i> ${connected ? "Connected" : state === "checking" ? "Checking…" : "Disconnected"}`;
+  // Poll as a fallback for silent drops; the main process also pushes
+  // "connection lost" immediately. Reconnecting owns the status while active.
+  let pollBusy = false;
+  const pollStatus = async () => {
+    if (pollBusy || SFTP._reconnect.state !== "idle") return;
+    pollBusy = true;
+    try {
+      const result = await api.sftpConnectionStatus(sessionId).catch(() => ({ connected: false }));
+      if (SFTP._reconnect.state !== "idle") return;
+      if (result.connected) SFTP._setSessionStatus("connected");
+      else SFTP._onSessionConnectionLost("Connection lost");
+    } finally {
+      pollBusy = false;
     }
   };
-  const pollStatus = async () => {
-    const result = await api.sftpConnectionStatus(sessionId).catch(() => ({ connected: false }));
-    setStatus(result.connected ? "connected" : "disconnected", result.transport || conn.transport);
-  };
-  setStatus("checking", conn.transport);
-  pollStatus();
+  // Main already connected the session when opening the window.
+  SFTP._setSessionStatus("connected");
   const statusPoll = setInterval(pollStatus, 4000);
-
-  // Main already connected the session when opening the window; verify list works.
-  setStatus("connected", conn.transport);
 
   if (kind === "terminal") {
     document.getElementById("remote-terminal-pane").classList.add("active");
@@ -98,6 +86,7 @@
 
   window.addEventListener("beforeunload", () => {
     clearInterval(statusPoll);
+    SFTP._closingSession = true;
     try {
       if (SFTP._activeShellId) api.sftpShellStop(SFTP._activeShellId);
     } catch {}

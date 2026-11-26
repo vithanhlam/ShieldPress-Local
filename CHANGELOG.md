@@ -1,5 +1,22 @@
 # Changelog
 
+## v2.5.72
+
+**SFTP / Terminal**
+- Terminal and SFTP/FTP windows reconnect automatically when the connection drops (backoff 1s → 30s, up to 15 attempts), with a live countdown and a "Reconnect now" button; reconnecting resumes as soon as the network comes back
+- The terminal keeps its scrollback across reconnects and opens a fresh shell on the same view; typing `exit` offers "Press Enter to start a new shell"
+- Dead connections are detected faster (SSH keepalive ~15s) and pushed to the window immediately instead of waiting for the next status poll
+- Uploads, file listing and metrics transparently reconnect an open window session instead of failing with "Not connected"
+
+**Uploads**
+- Smoother drag and drop: no flickering or stuck highlight, a compact "Drop to upload to /path" banner, and dropping onto a folder row uploads into that folder
+- Faster pre-upload checks (one remote listing instead of one round-trip per file) and drops made during a running transfer are queued instead of rejected
+- Transfer panel adds "Failed only", "Retry all (N)" and "Dismiss all"; failed files are moved to the top with the error reason shown
+- Files that failed because the connection dropped are retried automatically after reconnecting; success/failure counters stay correct after retries
+
+**Release**
+- Builds updated Windows NSIS (`.exe`) and Ubuntu/Debian (`.deb`) installers
+
 ## v2.5.70
 
 **UI**

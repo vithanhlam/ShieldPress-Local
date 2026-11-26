@@ -1372,22 +1372,39 @@ code,
   background: rgba(61, 138, 255, 0.06) !important;
 }
 
+/* A compact banner instead of a full-cover overlay keeps the file list
+   visible, so a highlighted target folder row can be seen while dragging. */
 [data-drop-zone].is-drop-target::after {
-  content: "Drop files to upload";
+  content: attr(data-drop-label);
   position: absolute;
-  inset: 10px;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
   z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  max-width: calc(100% - 40px);
+  padding: 9px 16px;
   pointer-events: none;
-  border-radius: 10px;
-  border: 2px dashed var(--accent);
-  background: rgba(8, 11, 17, 0.72);
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: rgba(8, 11, 17, 0.9);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
   color: var(--text0);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  animation: sftp-drop-in 0.12s ease-out;
+}
+
+@keyframes sftp-drop-in {
+  from { opacity: 0; transform: translate(-50%, 6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+tr.is-drop-folder td {
+  background: rgba(61, 138, 255, 0.22) !important;
+  box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent);
 }
 
 #sftp-file-list.is-drop-target,
@@ -1975,6 +1992,59 @@ tr.remote-row-selected td {
 
 .sftp-xfer-status {
   flex-shrink: 0;
+  font-size: 11px;
+}
+
+.sftp-xfer-bulk {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.sftp-xfer-bulk-msg {
+  margin-right: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--red);
+}
+
+.sftp-xfer-bulk [data-xfer-filter].is-active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.sftp-xfer.has-failures {
+  border-color: rgba(255, 107, 107, 0.45);
+}
+
+.sftp-xfer.show-failed-only .sftp-xfer-row:not(.is-fail) {
+  display: none;
+}
+
+.sftp-xfer.is-collapsed .sftp-xfer-bulk [data-xfer-filter] {
+  display: none !important;
+}
+
+.sftp-xfer-row.is-fail {
+  background: rgba(255, 107, 107, 0.06);
+}
+
+.sftp-xfer-reason {
+  display: block;
+  font-family: var(--font, inherit);
+  font-size: 10px;
+  color: var(--red);
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sftp-reconnect-btn {
+  margin-left: 8px;
+  padding: 2px 8px;
   font-size: 11px;
 }
 

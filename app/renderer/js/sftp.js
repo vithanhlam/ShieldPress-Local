@@ -320,12 +320,7 @@ window.SFTP = {
           api.sftpShellAck(id);
         }
       });
-      api.onSftpShellExit(({ id }) => {
-        if (id === this._activeShellId) {
-          this._xterm?.writeln("\r\n\x1b[33m[SSH session closed]\x1b[0m");
-          this._activeShellId = null;
-        }
-      });
+      api.onSftpShellExit(({ id }) => this._onShellExit(id));
       this._listening = true;
     }
     this._setupRemoteKeyboard();
@@ -808,11 +803,11 @@ window.SFTP = {
       || document.getElementById("remote-browser-pane")
       || document.getElementById("sftp-file-list");
     if (!zone) return;
-    this._bindFileDropZone(zone, async (paths) => {
+    this._bindFileDropZone(zone, async (paths, folder) => {
       const id = document.getElementById("sftp-browser-conn-id")?.value;
       if (!id) return toast("Not connected", "warn");
-      await this._uploadLocalPaths(id, paths, this._currentPath, () => this._loadDir());
-    });
+      await this._uploadLocalPaths(id, paths, folder || this._currentPath, () => this._loadDir());
+    }, { getRemoteDir: () => this._currentPath, folderRowSelector: "tr[data-remote-path]" });
     const list = document.getElementById("sftp-file-list");
     if (list) this._bindRemoteListEvents(list, "browser");
   },
@@ -859,7 +854,7 @@ window.SFTP = {
     return paths;
   },
 
-  _bindFileDropZone(zone, onPaths) {
+  _bindFileDropZone(zone, onPaths, opts = {}) {
     if (!zone || zone.dataset.fileDropBound === "1") return;
     zone.dataset.fileDropBound = "1";
 
@@ -878,57 +873,90 @@ window.SFTP = {
     }
 
     const isFileDrag = (e) => !!e.dataTransfer?.types?.includes("Files");
-    const stillInside = (e) => {
-      // relatedTarget is often null on Linux; elementFromPoint is reliable.
-      const related = e.relatedTarget;
-      if (related && zone.contains(related)) return true;
-      const x = e.clientX;
-      const y = e.clientY;
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
-      if (x <= 0 && y <= 0) return false;
-      const under = document.elementFromPoint(x, y);
-      return !!(under && zone.contains(under));
+    // dragenter/dragleave fire for every child element and are unreliable on
+    // Linux (relatedTarget is often null), which made the overlay flicker or
+    // stick. Instead the highlight stays on while dragover keeps arriving
+    // (Chromium sends it every ~50ms) and clears shortly after it stops.
+    let active = false;
+    let idleTimer = null;
+    let folderRow = null;
+    const setFolderRow = (row) => {
+      if (row === folderRow) return;
+      folderRow?.classList.remove("is-drop-folder");
+      folderRow = row;
+      folderRow?.classList.add("is-drop-folder");
     };
-    const paint = (active) => {
-      zone.classList.toggle("is-drop-target", !!active);
+    const targetFolder = (e) => {
+      if (!opts.folderRowSelector) return null;
+      const row = e.target?.closest?.(opts.folderRowSelector);
+      return row && zone.contains(row) && row.dataset.remoteType === "directory" ? row : null;
+    };
+    const labelFor = (row) => {
+      const dir = row ? decodeURIComponent(row.dataset.remotePath || "") : (opts.getRemoteDir?.() || "");
+      return dir ? `Drop to upload to ${dir}` : "Drop files to upload";
+    };
+    const clear = () => {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+      setFolderRow(null);
+      if (!active) return;
+      active = false;
+      zone.classList.remove("is-drop-target");
+    };
+    const touch = (e) => {
+      const row = targetFolder(e);
+      setFolderRow(row);
+      const label = labelFor(row);
+      if (zone.dataset.dropLabel !== label) zone.dataset.dropLabel = label;
+      if (!active) {
+        active = true;
+        zone.classList.add("is-drop-target");
+      }
+      clearTimeout(idleTimer);
+      // Safety net: dragover repeats while hovering, so silence means the drag ended elsewhere.
+      idleTimer = setTimeout(clear, 600);
     };
 
-    zone.addEventListener("dragenter", (e) => {
+    const onOver = (e) => {
       if (!isFileDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      paint(true);
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-    });
-
-    zone.addEventListener("dragover", (e) => {
-      if (!isFileDrag(e)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-      paint(true);
-    });
-
+      touch(e);
+    };
+    zone.addEventListener("dragenter", onOver);
+    zone.addEventListener("dragover", onOver);
     zone.addEventListener("dragleave", (e) => {
       if (!isFileDrag(e)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (stillInside(e)) return;
-      paint(false);
+      // Moving between children fires dragenter(child) then dragleave(parent);
+      // ignore those. A real exit clears after a short grace period so a
+      // quick re-entry does not flash the highlight.
+      const related = e.relatedTarget;
+      if (related && zone.contains(related)) return;
+      if (!related && Number.isFinite(e.clientX) && (e.clientX > 0 || e.clientY > 0)) {
+        const under = document.elementFromPoint(e.clientX, e.clientY);
+        if (under && zone.contains(under)) return;
+      }
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(clear, 80);
     });
+    window.addEventListener("dragend", clear);
+    window.addEventListener("blur", clear);
 
     zone.addEventListener("drop", async (e) => {
       if (!isFileDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      paint(false);
+      const row = targetFolder(e);
+      const remoteDir = row ? decodeURIComponent(row.dataset.remotePath || "") : null;
+      clear();
       const paths = this._extractDropPaths(e);
       if (!paths.length) {
         toast("Could not read dropped files. Try again or use Upload.", "warn");
         return;
       }
       try {
-        await onPaths(paths);
+        await onPaths(paths, remoteDir || null);
       } catch (err) {
         toast(err?.message || "Upload failed", "error");
       }
@@ -1113,7 +1141,7 @@ window.SFTP = {
 
   async downloadRemote(id, remotePath, isDirectory) {
     if (!id) return;
-    if (this._xferBusy) return toast("A transfer is already in progress", "warn");
+    if (this._xferBusy || this._xferPreparing) return toast("A transfer is already in progress", "warn");
     const localDir = await api.openFileDialog({ properties: ["openDirectory"] });
     if (!localDir) return;
     const name = remotePath.split("/").pop();
@@ -1130,6 +1158,7 @@ window.SFTP = {
     this._xferShow(true);
     this._xferBusy = true;
     this._xferConnId = id;
+    this._xferOnDone = null;
     this._xferSetBusy(true);
     this._xferSetMeta(isDirectory ? "Scanning folder..." : "Preparing download...", "0 / 0", 0);
     try {
@@ -1144,6 +1173,7 @@ window.SFTP = {
     } finally {
       this._xferBusy = false;
       this._xferSetBusy(false);
+      this._drainUploadQueue();
     }
   },
 
@@ -1151,7 +1181,7 @@ window.SFTP = {
     const id = document.getElementById(scope === "terminal" ? "sftp-term-conn-id" : "sftp-browser-conn-id")?.value;
     const selected = this._remoteSelections.filter((item) => item.scope === scope);
     if (!id || !selected.length) return toast("Select at least one file or folder", "warn");
-    if (this._xferBusy) return toast("A transfer is already in progress", "warn");
+    if (this._xferBusy || this._xferPreparing) return toast("A transfer is already in progress", "warn");
     const localDir = await api.openFileDialog({ properties: ["openDirectory"] });
     if (!localDir) return;
     const jobs = [];
@@ -1168,6 +1198,7 @@ window.SFTP = {
     this._xferShow(true);
     this._xferBusy = true;
     this._xferConnId = id;
+    this._xferOnDone = null;
     this._xferSetBusy(true);
     try {
       const result = await api.sftpDownloadBatch(id, jobs);
@@ -1176,6 +1207,7 @@ window.SFTP = {
     } finally {
       this._xferBusy = false;
       this._xferSetBusy(false);
+      this._drainUploadQueue();
     }
   },
 
@@ -1195,42 +1227,80 @@ window.SFTP = {
   },
 
   async _uploadLocalPaths(id, localPaths, remoteDir, onDone) {
-    if (this._xferBusy) return toast("A transfer is already in progress", "warn");
+    if (!id) return toast("Not connected", "warn");
+    const paths = [...new Set((localPaths || []).filter(Boolean))];
+    if (!paths.length) return;
+    // Never reject a drop because another transfer is running: queue it.
+    if (this._xferBusy || this._xferPreparing) {
+      this._uploadQueue ||= [];
+      this._uploadQueue.push({ id, localPaths: paths, remoteDir, onDone });
+      toast(`Queued ${paths.length} item(s). They will upload when the current transfer finishes.`, "info");
+      return;
+    }
+    this._xferPreparing = true;
+    try {
+      await this._runUpload(id, paths, remoteDir, onDone);
+    } finally {
+      this._xferPreparing = false;
+      this._xferBusy = false;
+      this._xferSetBusy(false);
+      this._xferRefreshActions();
+      this._drainUploadQueue();
+    }
+  },
+
+  async _runUpload(id, localPaths, remoteDir, onDone) {
     this._xferDirection = "upload";
+    this._xferReset();
+    this._xferConnId = id;
+    this._xferOnDone = onDone;
+    this._xferShow(true);
+    this._xferSetMeta(`Checking ${localPaths.length} item(s)...`, "0 / 0", 0);
+    const base = String(remoteDir || "/").replace(/\/+$/, "");
+
+    // Stat local items in parallel and read the target folder once instead of
+    // one sequential round-trip per dropped item.
+    const [infos, listing] = await Promise.all([
+      Promise.all(localPaths.map((p) => api.sftpStatLocal(p).catch(() => ({ exists: false })))),
+      api.sftpList(id, remoteDir).catch(() => null),
+    ]);
+    const remoteByName = listing?.success ? new Map((listing.items || []).map((item) => [item.name, item])) : null;
+
     const jobs = [];
     let conflictMode = null;
-    this._xferReset();
-    this._xferShow(true);
-    this._xferSetMeta("Checking files...", "0 / 0", 0);
-
-    for (const localPath of localPaths) {
-      const info = await api.sftpStatLocal(localPath);
-      if (!info.exists) {
-        this._xferAddRow("skip-" + localPath, localPath, "fail", "Not found");
+    let skipped = 0;
+    for (let i = 0; i < localPaths.length; i++) {
+      const localPath = localPaths[i];
+      const info = infos[i];
+      if (!info?.exists) {
+        this._xferAddRow("skip-" + i, localPath, "fail", "Local file not found");
+        skipped++;
         continue;
       }
       const name = info.name;
-      const remotePath = (remoteDir.replace(/\/+$/, "") || "") + "/" + name;
-      const exists = await api.sftpCheckExists(id, remotePath);
+      const remotePath = base + "/" + name;
+      let exists;
+      if (remoteByName) {
+        const hit = remoteByName.get(name);
+        exists = hit ? { exists: true, isDirectory: !!hit.isDirectory, size: hit.size } : { exists: false };
+      } else {
+        exists = await api.sftpCheckExists(id, remotePath).catch(() => ({ exists: false }));
+      }
       if (exists.exists) {
-        if (exists.isDirectory && !info.isDirectory) {
-          this._xferAddRow("skip-" + name, name, "fail", "Cannot overwrite a folder with a file");
-          continue;
-        }
-        if (!exists.isDirectory && info.isDirectory) {
-          this._xferAddRow("skip-" + name, name, "fail", "Cannot overwrite a file with a folder");
+        if (exists.isDirectory !== !!info.isDirectory) {
+          this._xferAddRow("skip-" + i, name, "fail", exists.isDirectory ? "A folder with this name exists" : "A file with this name exists");
+          skipped++;
           continue;
         }
         const decision = conflictMode || await this._askUploadConflict(name, info.isDirectory, exists.size);
         if (decision === "cancel") {
           this._xferSetMeta("Upload cancelled", "0 / 0", 0);
+          this._xferEls("current").forEach((el) => { el.textContent = "Nothing was uploaded"; });
           return;
         }
-        if (decision === "overwriteAll" || decision === "skipAll") {
-          conflictMode = decision;
-        }
+        if (decision === "overwriteAll" || decision === "skipAll") conflictMode = decision;
         if (decision === "skip" || decision === "skipAll") {
-          this._xferAddRow("skip-" + name, name, "skip", "Skipped");
+          this._xferAddRow("skip-" + i, name, "skip", "Skipped");
           continue;
         }
       }
@@ -1238,29 +1308,34 @@ window.SFTP = {
     }
 
     if (!jobs.length) {
-      this._xferSetMeta("Nothing to upload", "0 / 0", 0);
+      this._xferSetMeta(skipped ? `Nothing uploaded · ${skipped} item(s) could not be uploaded` : "Nothing to upload", "0 / 0", 0);
       return;
     }
 
     this._xferBusy = true;
-    this._xferConnId = id;
-    this._xferOnDone = onDone;
     this._xferSetBusy(true);
     this._xferSetMeta("Uploading...", "0 / ?", 0);
-    try {
-      const result = await api.sftpUploadBatch(id, jobs);
-      const uploaded = result.uploaded || 0;
-      const failed = result.failed || 0;
-      if (result.cancelled) toast("Upload stopped", "warn");
-      else if (result.disconnect) toast("Connection lost during upload", "error");
-      else if (uploaded && !failed) toast(`Uploaded ${uploaded} file(s)`, "success");
-      else if (uploaded) toast(`Uploaded ${uploaded} file(s), ${failed} failed`, "warn");
-      else toast(result.message || "Upload failed", "error");
-      if (uploaded > 0 && onDone) await onDone();
-    } finally {
-      this._xferBusy = false;
-      this._xferSetBusy(false);
+    const result = await api.sftpUploadBatch(id, jobs);
+    const uploaded = result.uploaded || 0;
+    const failed = result.failed || 0;
+    if (result.cancelled) toast("Upload stopped", "warn");
+    else if (result.disconnect) toast("Connection lost during upload. Failed files can be retried.", "error", 6000);
+    else if (uploaded && !failed) toast(`Uploaded ${uploaded} file(s)`, "success");
+    else if (uploaded) toast(`Uploaded ${uploaded} file(s), ${failed} failed. Use "Retry all" in the transfer panel.`, "warn", 6000);
+    else toast(result.message || "Upload failed", "error");
+    if (uploaded > 0 && onDone) await onDone();
+  },
+
+  _drainUploadQueue() {
+    if (!this._uploadQueue?.length || this._xferBusy || this._xferPreparing) return;
+    // Keep failed rows visible until the user retries or dismisses them;
+    // starting the next batch would wipe them from the panel.
+    if (this._xferRetryable().length) {
+      toast(`${this._uploadQueue.length} queued upload(s) will start after you retry or dismiss the failed files.`, "info", 6000);
+      return;
     }
+    const next = this._uploadQueue.shift();
+    setTimeout(() => this._uploadLocalPaths(next.id, next.localPaths, next.remoteDir, next.onDone), 0);
   },
 
   _askUploadConflict(name, isDirectory, size) {
@@ -1295,6 +1370,10 @@ window.SFTP = {
 
   async cancelUpload() {
     if (this._xferDirection === "delete") return;
+    if (this._uploadQueue?.length) {
+      toast(`Cleared ${this._uploadQueue.length} queued upload(s)`, "info");
+      this._uploadQueue = [];
+    }
     await api.sftpUploadCancel();
     this._xferSetMeta("Cancelling...", null, null);
   },
@@ -1305,29 +1384,80 @@ window.SFTP = {
     });
   },
 
+  // Failed rows that still have enough information to be sent again.
+  _xferRetryable() {
+    const state = this._xferState || {};
+    return Object.keys(state).filter((key) => state[key] === "fail" && this._xferFiles?.[key]).map(Number);
+  },
+
   async retryUpload(index) {
-    const job = this._xferFiles?.[index];
-    if (!job || this._xferBusy) return;
+    return this._retryXfer([Number(index)]);
+  },
+
+  async retryAllFailed() {
+    const indexes = this._xferRetryable();
+    if (!indexes.length) return toast("No failed files to retry", "info");
+    return this._retryXfer(indexes);
+  },
+
+  async _retryXfer(indexes) {
+    if (this._xferBusy || this._xferPreparing) return toast("A transfer is already in progress", "warn");
     const id = this._xferConnId;
-    if (!id) return;
+    if (!id) return toast("Original connection for these files is unknown. Upload them again.", "warn");
+    const jobs = indexes.map((index) => ({ index, job: this._xferFiles?.[index] })).filter((x) => x.job);
+    if (!jobs.length) return;
     this._xferBusy = true;
     this._xferSetBusy(true);
-    this._xferUpdateRow(index, job.name, "pending");
+    this._xferEls("root").forEach((el) => el.classList.remove("is-collapsed", "show-failed-only"));
+    for (const { index, job } of jobs) this._xferUpdateRow(index, job.name, "pending");
+    this._xferSetMeta(`Retrying ${jobs.length} file(s)...`, this._xferCountText(), null);
     try {
-      const download = this._xferDirection === "download" || job.direction === "download";
-      const result = download
-        ? await api.sftpDownloadBatch(id, [{ ...job, index, isDirectory: false }], { retry: true })
-        : await api.sftpUploadBatch(id, [{ ...job, index }], { retry: true });
-      if (result.success && this._xfer) {
-        this._xfer.ok++;
-        this._xfer.fail = Math.max(0, (this._xfer.fail || 0) - 1);
+      const downloads = jobs.filter(({ job }) => this._xferDirection === "download" || job.direction === "download");
+      const uploads = jobs.filter((x) => !downloads.includes(x));
+      let ok = 0;
+      let disconnect = false;
+      if (uploads.length) {
+        const r = await api.sftpUploadBatch(id, uploads.map(({ index, job }) => ({ ...job, index })), { retry: true });
+        ok += r.uploaded || 0;
+        disconnect ||= !!r.disconnect;
       }
-      if (result.success && this._xferOnDone) await this._xferOnDone();
-      if (!result.success) toast(result.message || "Retry failed", "error");
+      if (downloads.length) {
+        const r = await api.sftpDownloadBatch(id, downloads.map(({ index, job }) => ({ ...job, index, isDirectory: false })), { retry: true });
+        ok += r.downloaded || 0;
+        disconnect ||= !!r.disconnect;
+      }
+      const left = this._xferRetryable().length;
+      if (!left) {
+        toast(`Retried ${jobs.length} file(s) successfully`, "success");
+        this._xferSetMeta(`All files ${this._xferDirection === "download" ? "downloaded" : "uploaded"}`, this._xferCountText(), 100);
+        this._xferEls("current").forEach((el) => { el.textContent = "Retry finished"; });
+        this.toggleTransfer(true);
+      } else {
+        toast(disconnect ? "Connection lost again during retry" : `${left} file(s) still failed`, "error");
+        this._xferFinishWithFailures(disconnect);
+      }
+      if (ok > 0 && this._xferOnDone) await this._xferOnDone();
     } finally {
       this._xferBusy = false;
       this._xferSetBusy(false);
+      this._xferRefreshActions();
+      this._drainUploadQueue();
     }
+  },
+
+  dismissTransfers() {
+    if (this._xferBusy) return toast("Stop or cancel the running transfer first", "warn");
+    this._xferReset();
+    this._xferShow(false);
+    this._drainUploadQueue();
+  },
+
+  toggleFailedOnly() {
+    this._xferEls("root").forEach((el) => {
+      el.classList.remove("is-collapsed");
+      el.classList.toggle("show-failed-only");
+    });
+    this._xferRefreshActions();
   },
 
   _xferPanels() {
@@ -1342,20 +1472,71 @@ window.SFTP = {
   },
 
   _xferShow(visible) {
-    this._xferEls("root").forEach((el) => { el.style.display = visible ? "" : "none"; });
+    this._xferEls("root").forEach((el) => {
+      el.style.display = visible ? "" : "none";
+      if (visible) this._xferEnsureActionBar(el);
+    });
+  },
+
+  // Bulk actions live in one bar injected into every transfer panel so the
+  // dashboard page and the remote window markup stay in sync.
+  _xferEnsureActionBar(root) {
+    if (root.querySelector(".sftp-xfer-bulk")) return;
+    const bar = document.createElement("div");
+    bar.className = "sftp-xfer-bulk";
+    bar.style.display = "none";
+    bar.innerHTML = `
+      <span class="sftp-xfer-bulk-msg"><i class="fas fa-exclamation-triangle"></i> <span data-xfer-fail-count>0</span> failed</span>
+      <button type="button" class="btn btn-ghost btn-xs" data-xfer-filter onclick="SFTP.toggleFailedOnly()" title="Show only failed files"><i class="fas fa-filter"></i> <span>Failed only</span></button>
+      <button type="button" class="btn btn-primary btn-xs" data-xfer-retry-all onclick="SFTP.retryAllFailed()" title="Retry every failed file"><i class="fas fa-redo"></i> Retry all</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-xfer-dismiss onclick="SFTP.dismissTransfers()" title="Clear this transfer list"><i class="fas fa-times"></i> Dismiss all</button>`;
+    root.querySelector(".sftp-xfer-head")?.after(bar);
+  },
+
+  _xferRefreshActions() {
+    const failed = this._xferRetryable().length;
+    const hardFailed = Object.values(this._xferState || {}).filter((s) => s === "fail").length;
+    const busy = !!this._xferBusy;
+    this._xferEls("root").forEach((root) => {
+      this._xferEnsureActionBar(root);
+      const bar = root.querySelector(".sftp-xfer-bulk");
+      if (!bar) return;
+      const hasRows = !!root.querySelector(".sftp-xfer-row");
+      bar.style.display = !busy && hasRows ? "" : "none";
+      const msg = bar.querySelector(".sftp-xfer-bulk-msg");
+      if (msg) msg.style.display = hardFailed ? "" : "none";
+      const count = bar.querySelector("[data-xfer-fail-count]");
+      if (count) count.textContent = String(hardFailed);
+      const retry = bar.querySelector("[data-xfer-retry-all]");
+      if (retry) {
+        retry.style.display = failed ? "" : "none";
+        retry.innerHTML = `<i class="fas fa-redo"></i> Retry all (${failed})`;
+      }
+      const filter = bar.querySelector("[data-xfer-filter]");
+      if (filter) {
+        filter.style.display = hardFailed ? "" : "none";
+        filter.classList.toggle("is-active", root.classList.contains("show-failed-only"));
+        const label = filter.querySelector("span");
+        if (label) label.textContent = root.classList.contains("show-failed-only") ? "Show all" : "Failed only";
+      }
+    });
   },
 
   _xferReset() {
-    this._xfer = { total: 0, done: 0, ok: 0, fail: 0 };
+    this._xfer = { total: 0 };
     this._xferFiles = {};
-    this._xferEls("root").forEach((el) => el.classList.remove("is-collapsed", "is-busy"));
+    this._xferState = {};
+    this._xferPendingProgress = null;
+    this._xferEls("root").forEach((el) => el.classList.remove("is-collapsed", "is-busy", "show-failed-only", "has-failures"));
     this._xferEls("list").forEach((el) => { el.innerHTML = ""; });
     this._xferEls("current").forEach((el) => { el.textContent = ""; });
     this._xferEls("bar").forEach((el) => { el.style.width = "0%"; });
+    this._xferRefreshActions();
   },
 
   _xferSetBusy(busy) {
     this._xferEls("root").forEach((el) => el.classList.toggle("is-busy", !!busy));
+    this._xferRefreshActions();
   },
 
   _xferSetMeta(label, count, pct) {
@@ -1364,7 +1545,22 @@ window.SFTP = {
     if (pct != null) this._xferEls("bar").forEach((el) => { el.style.width = Math.max(0, Math.min(100, pct)) + "%"; });
   },
 
+  _xferCounts() {
+    const values = Object.values(this._xferState || {});
+    return {
+      ok: values.filter((s) => s === "ok").length,
+      fail: values.filter((s) => s === "fail").length,
+    };
+  },
+
+  _xferCountText() {
+    const { ok, fail } = this._xferCounts();
+    return `${ok} done · ${fail} failed`;
+  },
+
   _xferAddRow(id, name, status, detail) {
+    this._xferState ||= {};
+    if (status === "ok" || status === "fail" || status === "skip") this._xferState[id] = status;
     const html = this._xferRowHtml(id, name, status, detail);
     this._xferEls("list").forEach((el) => { el.insertAdjacentHTML("afterbegin", html); });
   },
@@ -1374,26 +1570,75 @@ window.SFTP = {
     const map = {
       pending: { cls: "sftp-xfer-pending", icon: "fa-spinner fa-spin", text: downloading ? "Downloading" : "Uploading" },
       ok: { cls: "sftp-xfer-ok", icon: "fa-check", text: "Done" },
-      fail: { cls: "sftp-xfer-fail", icon: "fa-times", text: detail || "Failed" },
+      fail: { cls: "sftp-xfer-fail", icon: "fa-times", text: "Failed" },
       skip: { cls: "sftp-xfer-skip", icon: "fa-minus", text: detail || "Skipped" },
     };
     const meta = map[status] || map.pending;
     const retry = status === "fail" && this._xferFiles?.[id]
-      ? `<button class="btn btn-ghost btn-xs sftp-xfer-retry" title="Retry" onclick="SFTP.retryUpload(${Number(id)})"><i class="fas fa-redo"></i></button>`
+      ? `<button class="btn btn-ghost btn-xs sftp-xfer-retry" title="Retry this file" onclick="SFTP.retryUpload(${Number(id)})"><i class="fas fa-redo"></i></button>`
       : "";
-    return `<div class="sftp-xfer-row" data-xfer-id="${this._esc(String(id))}">
+    const reason = status === "fail" && detail
+      ? `<span class="sftp-xfer-reason" title="${this._esc(detail)}">${this._esc(detail)}</span>`
+      : "";
+    return `<div class="sftp-xfer-row is-${status}" data-xfer-id="${this._esc(String(id))}">
       <span class="sftp-xfer-status ${meta.cls}"><i class="fas ${meta.icon}"></i> ${this._esc(meta.text)}</span>
-      <span class="sftp-xfer-name" title="${this._esc(name)}">${this._esc(name)}</span>
+      <span class="sftp-xfer-name" title="${this._esc(name)}">${this._esc(name)}${reason}</span>
       ${retry}
     </div>`;
   },
 
   _xferUpdateRow(id, name, status, detail) {
+    this._xferState ||= {};
+    if (status === "pending") delete this._xferState[id];
+    else this._xferState[id] = status;
     const html = this._xferRowHtml(id, name, status, detail);
     this._xferEls("list").forEach((list) => {
       const row = list.querySelector(`[data-xfer-id="${CSS.escape(String(id))}"]`);
       if (row) row.outerHTML = html;
       else list.insertAdjacentHTML("afterbegin", html);
+    });
+  },
+
+  // Bring every failed row to the top so failures are easy to find in long lists.
+  _xferFinishWithFailures(disconnect) {
+    const { fail } = this._xferCounts();
+    this._xferEls("list").forEach((list) => {
+      [...list.querySelectorAll(".sftp-xfer-row.is-fail")].reverse().forEach((row) => list.prepend(row));
+      list.scrollTop = 0;
+    });
+    this._xferEls("root").forEach((el) => {
+      el.classList.remove("is-collapsed");
+      el.classList.toggle("has-failures", fail > 0);
+    });
+    this._xferSetMeta(disconnect ? "Connection lost" : `Finished with ${fail} failed file(s)`, this._xferCountText(), 100);
+    this._xferEls("current").forEach((el) => {
+      el.textContent = disconnect
+        ? "Waiting for the connection, then use Retry all"
+        : "Failed files are listed first. Use Retry all or Dismiss all.";
+    });
+    this._xferRefreshActions();
+  },
+
+  // Byte progress arrives many times per second from several parallel
+  // workers. Paint at most once per frame to keep the window responsive.
+  _xferQueueProgress(msg) {
+    const first = !this._xferPendingProgress;
+    this._xferPendingProgress = msg;
+    if (!first) return;
+    requestAnimationFrame(() => {
+      const latest = this._xferPendingProgress;
+      this._xferPendingProgress = null;
+      if (!latest || !this._xferBusy) return;
+      const verb = this._xferDirection === "download" ? "Downloading" : "Uploading";
+      const total = latest.total || this._xfer?.total || 0;
+      const bytesTotal = latest.bytesTotal || 0;
+      const transferred = latest.transferred || 0;
+      const fileFrac = bytesTotal ? Math.min(1, transferred / bytesTotal) : 0;
+      const { ok, fail } = this._xferCounts();
+      const pct = total ? ((ok + fail + fileFrac) / total) * 100 : fileFrac * 100;
+      const sizeText = bytesTotal ? ` · ${this._fmtSize(transferred)} / ${this._fmtSize(bytesTotal)}` : "";
+      this._xferEls("current").forEach((el) => { el.textContent = `${latest.name || ""}${sizeText}`; });
+      this._xferSetMeta(`${verb} ${Math.min(total, ok + fail + 1)} / ${total} files`, this._xferCountText(), pct);
     });
   },
 
@@ -1416,57 +1661,49 @@ window.SFTP = {
       };
     }
     if (msg.type === "batch-start") {
-      this._xfer = { total: msg.total || 0, done: 0, ok: 0, fail: 0 };
+      this._xfer = { total: msg.total || 0 };
       this._xferSetBusy(true);
       this._xferSetMeta(msg.total ? `${verb} 0 / ${msg.total} files` : `No files to ${downloading ? "download" : "upload"}`, `0 / ${msg.total || 0}`, 0);
     }
     if (msg.type === "file-start") {
       this._xferUpdateRow(msg.index, msg.name, "pending");
       this._xferEls("current").forEach((el) => { el.textContent = msg.name || ""; });
-      this._xferSetMeta(`${verb} ${msg.index} / ${msg.total} files`, `${this._xfer?.ok || 0} done · ${this._xfer?.fail || 0} failed`, msg.total ? ((msg.index - 1) / msg.total) * 100 : 0);
-    }
-    if (msg.type === "file-progress") {
-      const total = msg.total || this._xfer?.total || 0;
-      const bytesTotal = msg.bytesTotal || 0;
-      const transferred = msg.transferred || 0;
-      const fileFrac = bytesTotal ? Math.min(1, transferred / bytesTotal) : 0;
-      const pct = total ? ((Math.max(0, (msg.index || 1) - 1) + fileFrac) / total) * 100 : fileFrac * 100;
-      const sizeText = bytesTotal ? ` · ${this._fmtSize(transferred)} / ${this._fmtSize(bytesTotal)}` : "";
-      this._xferEls("current").forEach((el) => { el.textContent = `${msg.name || ""}${sizeText}`; });
-      this._xferSetMeta(`${verb} ${msg.index} / ${total} files`, `${this._xfer?.ok || 0} done · ${this._xfer?.fail || 0} failed`, pct);
-    }
-    if (msg.type === "file-done") {
-      if (this._xfer && !msg.retry) {
-        if (msg.success) this._xfer.ok++;
-        else this._xfer.fail++;
-        this._xfer.done = msg.index;
+      if (!msg.retry) {
+        const total = msg.total || this._xfer?.total || 0;
+        const { ok, fail } = this._xferCounts();
+        this._xferSetMeta(`${verb} ${Math.min(total, ok + fail + 1)} / ${total} files`, this._xferCountText(), total ? ((ok + fail) / total) * 100 : 0);
       }
+    }
+    if (msg.type === "file-progress") this._xferQueueProgress(msg);
+    if (msg.type === "file-done") {
       this._xferUpdateRow(msg.index, msg.name, msg.success ? "ok" : "fail", msg.message);
-      const total = this._xfer?.total || msg.total || 0;
-      const ok = this._xfer?.ok || 0;
-      const fail = this._xfer?.fail || 0;
-      this._xferSetMeta(`${verb} ${msg.index} / ${total} files`, `${ok} done · ${fail} failed`, total ? (Math.max(ok + fail, msg.index) / total) * 100 : 0);
+      if (!msg.retry) {
+        const total = this._xfer?.total || msg.total || 0;
+        const { ok, fail } = this._xferCounts();
+        this._xferSetMeta(`${verb} ${Math.min(total, ok + fail)} / ${total} files`, this._xferCountText(), total ? ((ok + fail) / total) * 100 : 0);
+      } else {
+        this._xferEls("count").forEach((el) => { el.textContent = this._xferCountText(); });
+      }
     }
     if (msg.type === "batch-end") {
       const uploaded = msg.downloaded || msg.uploaded || 0;
       const failed = msg.failed || 0;
       const total = msg.total || 0;
+      this._xferPendingProgress = null;
+      this._lastBatchDisconnected = !!msg.disconnect;
       this._xferSetBusy(false);
-      let label = `${doneVerb} ${uploaded} file(s)`;
-      let current = downloading ? "All files downloaded" : "All files uploaded";
       if (msg.cancelled) {
-        label = downloading ? "Download stopped" : "Upload stopped";
-        current = downloading ? "Remaining files were not downloaded" : "Remaining files were not uploaded";
-      } else if (msg.disconnect) {
-        label = "Connection lost";
-        current = "Reconnect, then retry failed files";
-      } else if (failed) {
-        label = `Finished with ${failed} failed file(s)`;
-        current = "Retry failed files or hide this panel";
+        this._xferSetMeta(downloading ? "Download stopped" : "Upload stopped", `${uploaded} / ${total}`, 100);
+        this._xferEls("current").forEach((el) => { el.textContent = downloading ? "Remaining files were not downloaded" : "Remaining files were not uploaded"; });
+        if (failed) this._xferFinishWithFailures(false);
+      } else if (msg.disconnect || failed) {
+        this._xferFinishWithFailures(!!msg.disconnect);
+      } else {
+        this._xferSetMeta(`${doneVerb} ${uploaded} file(s)`, `${uploaded} / ${total}`, 100);
+        this._xferEls("current").forEach((el) => { el.textContent = downloading ? "All files downloaded" : "All files uploaded"; });
+        this.toggleTransfer(true);
       }
-      this._xferSetMeta(label, `${uploaded} / ${total}`, 100);
-      this._xferEls("current").forEach((el) => { el.textContent = current; });
-      if (!failed && !msg.cancelled && !msg.disconnect) this.toggleTransfer(true);
+      this._xferRefreshActions();
     }
   },
 
@@ -2086,7 +2323,7 @@ window.SFTP = {
       fontFamily: "'DejaVu Sans Mono', 'Liberation Mono', monospace",
       fontSize,
       lineHeight: 1.15,
-      scrollback: 2000,
+      scrollback: 5000,
       allowProposedApi: false,
       theme: {
         background: "#080b11", foreground: "#d8dee9", cursor: "#5ee787",
@@ -2100,9 +2337,18 @@ window.SFTP = {
     this._xterm.open(container);
     this._fitAddon.fit();
 
-    let shellSessionId = preferredShellSessionId;
+    this._shellConnectionKey = connectionKey;
+    this._shellPreferredId = preferredShellSessionId;
     this._xtermDataDisposable = this._xterm.onData((data) => {
-      if (shellSessionId) api.sftpShellWrite(shellSessionId, data);
+      if (this._activeShellId) {
+        api.sftpShellWrite(this._activeShellId, data);
+        return;
+      }
+      // While no shell is attached, Enter restarts an exited shell or retries
+      // a reconnect that gave up. Other keys are ignored instead of lost silently.
+      if (!/[\r\n]/.test(data)) return;
+      if (this._shellRestartPending) this._restartShell();
+      else if (this._reconnect.state === "failed" || this._reconnect.state === "waiting") this.reconnectNow();
     });
     this._xterm.onSelectionChange(() => this.autoCopyTerminalSelection());
     this._xterm.attachCustomKeyEventHandler((event) => {
@@ -2114,26 +2360,240 @@ window.SFTP = {
       }
       return true;
     });
+    let fitFrame = 0;
     this._resizeObserver = new ResizeObserver(() => {
-      this._fitAddon?.fit();
-      if (shellSessionId) api.sftpShellResize(shellSessionId, this._xterm.cols, this._xterm.rows);
+      // Coalesce resize bursts (window drag, splitter) into one fit per frame.
+      if (fitFrame) return;
+      fitFrame = requestAnimationFrame(() => {
+        fitFrame = 0;
+        if (!this._xterm) return;
+        this._fitAddon?.fit();
+        if (this._activeShellId) api.sftpShellResize(this._activeShellId, this._xterm.cols, this._xterm.rows);
+      });
     });
     this._resizeObserver.observe(container);
 
+    await this._attachShell();
+    this._xterm.focus();
+  },
+
+  // Open a PTY on the current transport and wire it to the existing xterm, so
+  // scrollback survives reconnects and shell restarts.
+  async _attachShell() {
+    if (!this._xterm) return false;
+    this._shellRestartPending = false;
     const result = await api.sftpShellStart(
-      connectionKey,
+      this._shellConnectionKey,
       this._xterm.cols,
       this._xterm.rows,
-      preferredShellSessionId || undefined,
+      this._shellPreferredId || undefined,
     );
     if (!result.success) {
       this._activeShellId = null;
-      this._xterm.writeln(`\x1b[31mSSH shell failed: ${result.message}\x1b[0m`);
-    } else {
-      shellSessionId = result.sessionId;
-      this._activeShellId = result.sessionId;
+      this._shellRestartPending = true;
+      this._xterm.writeln(`\r\n\x1b[31mSSH shell failed: ${result.message}. Press Enter to try again.\x1b[0m`);
+      return false;
     }
-    this._xterm.focus();
+    this._activeShellId = result.sessionId;
+    api.sftpShellResize(result.sessionId, this._xterm.cols, this._xterm.rows);
+    return true;
+  },
+
+  async _restartShell() {
+    if (this._shellStarting) return;
+    this._shellStarting = true;
+    try {
+      this._xterm?.writeln("\x1b[90mStarting a new shell...\x1b[0m");
+      await this._attachShell();
+      this._xterm?.focus();
+    } finally {
+      this._shellStarting = false;
+    }
+  },
+
+  // ── Auto reconnect (remote windows) ───────────────────────────────────────
+  _reconnect: { state: "idle", attempt: 0, timer: null, tick: null, reason: "" },
+  _reconnectDelays: [1000, 2000, 3000, 5000, 8000, 12000, 20000, 30000],
+  _reconnectMaxAttempts: 15,
+
+  _setSessionStatus(state, detail = "") {
+    const status = document.getElementById("remote-status");
+    const term = document.getElementById("sftp-term-os");
+    const kind = this._sessionKind;
+    const conn = this._connections.find((c) => c.id === this._sessionConnectionId);
+    const colors = { connected: "var(--green)", checking: "var(--yellow)", reconnecting: "var(--yellow)", offline: "var(--yellow)", failed: "var(--red)", closed: "var(--red)" };
+    const color = colors[state] || "var(--red)";
+    let label;
+    let short;
+    if (state === "connected") {
+      label = conn?.transport === "ssh" && kind !== "terminal" ? "SSH connected · SFTP unavailable" : `${kind === "ftp" ? "FTP" : kind === "terminal" ? "SSH" : "SFTP"} connected`;
+      short = "Connected";
+    } else if (state === "checking") {
+      label = "Checking connection…"; short = "Checking…";
+    } else if (state === "reconnecting") {
+      label = detail || "Reconnecting…"; short = "Reconnecting…";
+    } else if (state === "offline") {
+      label = "Offline · waiting for network"; short = "Offline";
+    } else if (state === "failed") {
+      label = detail || "Connection lost"; short = "Disconnected";
+    } else {
+      label = detail || "Session closed"; short = "Closed";
+    }
+    const showButton = state === "reconnecting" || state === "failed" || state === "offline";
+    if (status) {
+      status.innerHTML = `<span style="color:${color}"><i class="fas ${state === "reconnecting" ? "fa-sync fa-spin" : "fa-circle"}" style="font-size:${state === "reconnecting" ? 10 : 7}px"></i> ${this._esc(label)}</span>`
+        + (showButton ? `<button class="btn btn-ghost btn-xs sftp-reconnect-btn no-drag" onclick="SFTP.reconnectNow()" title="Reconnect now"><i class="fas fa-plug"></i> Reconnect now</button>` : "");
+    }
+    if (term) {
+      term.style.color = color;
+      term.innerHTML = `<i class="fas fa-circle" style="font-size:7px"></i> ${short}`;
+    }
+  },
+
+  _clearReconnectTimers() {
+    clearTimeout(this._reconnect.timer);
+    clearInterval(this._reconnect.tick);
+    this._reconnect.timer = null;
+    this._reconnect.tick = null;
+  },
+
+  // Entry point for every "connection is gone" signal: main-process push,
+  // shell exit on a dead transport, failed status poll, or the OS going offline.
+  _onSessionConnectionLost(reason = "Connection lost") {
+    if (!this._sessionMode || this._closingSession) return;
+    if (this._reconnect.state !== "idle") return;
+    this._reconnect = { state: "waiting", attempt: 0, timer: null, tick: null, reason };
+    this._activeShellId = null;
+    this._shellRestartPending = false;
+    this._stopRemoteMetrics?.();
+    this._xterm?.writeln(`\r\n\x1b[33m[Connection lost: ${String(reason).replace(/[\x00-\x1f]/g, "")}. Reconnecting automatically…]\x1b[0m`);
+    this._scheduleReconnect();
+  },
+
+  _scheduleReconnect() {
+    this._clearReconnectTimers();
+    if (this._closingSession) return;
+    if (navigator.onLine === false) {
+      this._reconnect.state = "offline";
+      this._setSessionStatus("offline");
+      return; // the window "online" event resumes reconnecting
+    }
+    const attempt = this._reconnect.attempt;
+    if (attempt >= this._reconnectMaxAttempts) {
+      this._reconnect.state = "failed";
+      this._setSessionStatus("failed", "Connection lost · auto reconnect gave up");
+      this._xterm?.writeln("\x1b[31m[Could not reconnect. Press Enter or click \"Reconnect now\" to try again.]\x1b[0m");
+      return;
+    }
+    const delay = this._reconnectDelays[Math.min(attempt, this._reconnectDelays.length - 1)];
+    this._reconnect.state = "waiting";
+    let remaining = Math.ceil(delay / 1000);
+    const paint = () => this._setSessionStatus("reconnecting", `Reconnecting in ${remaining}s… (attempt ${attempt + 1})`);
+    paint();
+    this._reconnect.tick = setInterval(() => { remaining = Math.max(0, remaining - 1); paint(); }, 1000);
+    this._reconnect.timer = setTimeout(() => this._attemptReconnect(), delay);
+  },
+
+  reconnectNow() {
+    if (!this._sessionMode || this._reconnect.state === "connecting") return;
+    if (this._reconnect.state === "idle") this._reconnect = { state: "waiting", attempt: 0, timer: null, tick: null, reason: "manual" };
+    if (this._reconnect.state === "failed") this._reconnect.attempt = 0;
+    this._attemptReconnect();
+  },
+
+  async _attemptReconnect() {
+    this._clearReconnectTimers();
+    if (this._closingSession) return;
+    this._reconnect.state = "connecting";
+    this._reconnect.attempt++;
+    this._setSessionStatus("reconnecting", `Reconnecting… (attempt ${this._reconnect.attempt})`);
+    const result = await api.sftpReconnectSession(this._sessionId).catch((err) => ({ success: false, message: err?.message }));
+    if (this._closingSession) return;
+    if (!result?.success) {
+      if (result?.code === "SESSION_CLOSED") {
+        this._reconnect.state = "closed";
+        this._setSessionStatus("closed", "Session closed · reopen this window");
+        return;
+      }
+      if (result?.code === "VAULT_LOCKED") {
+        this._reconnect.state = "failed";
+        this._setSessionStatus("failed", "Vault locked · unlock it in the main window, then reconnect");
+        this._xterm?.writeln("\x1b[31m[Credential vault is locked. Unlock it in the main window, then press Enter to reconnect.]\x1b[0m");
+        return;
+      }
+      this._xterm?.writeln(`\x1b[90m[Reconnect attempt ${this._reconnect.attempt} failed: ${String(result?.message || "unknown error").replace(/[\x00-\x1f]/g, "")}]\x1b[0m`);
+      this._scheduleReconnect();
+      return;
+    }
+    await this._onSessionReconnected(result);
+  },
+
+  async _onSessionReconnected(result) {
+    const attempts = this._reconnect.attempt;
+    this._reconnect = { state: "idle", attempt: 0, timer: null, tick: null, reason: "" };
+    const conn = this._connections.find((c) => c.id === this._sessionConnectionId);
+    if (conn && result.transport) conn.transport = result.transport;
+    this._setSessionStatus("connected");
+    if (this._sessionKind === "terminal") {
+      this._xterm?.writeln(`\x1b[32m[Reconnected${attempts > 1 ? ` after ${attempts} attempts` : ""}]\x1b[0m`);
+      await this._attachShell();
+      this._startRemoteMetrics?.(this._sessionId);
+      this.loadTermFiles?.();
+      this._xterm?.focus();
+    } else {
+      toast("Reconnected", "success");
+      this._loadDir?.();
+    }
+    // Files that failed only because the link dropped are retried for the user.
+    if (this._lastBatchDisconnected && !this._xferBusy && this._xferRetryable().length) {
+      this._lastBatchDisconnected = false;
+      toast("Retrying files that failed while disconnected…", "info");
+      this.retryAllFailed();
+    } else {
+      this._drainUploadQueue();
+    }
+  },
+
+  async _onShellExit(id) {
+    if (id !== this._activeShellId) return;
+    this._activeShellId = null;
+    if (!this._sessionMode) {
+      this._xterm?.writeln("\r\n\x1b[33m[SSH session closed]\x1b[0m");
+      return;
+    }
+    // A dropped link closes the PTY first; give the transport a moment to
+    // report its own state before deciding between "exited" and "lost".
+    await new Promise((r) => setTimeout(r, 400));
+    if (this._reconnect.state !== "idle" || this._closingSession) return;
+    const status = await api.sftpConnectionStatus(this._sessionId).catch(() => ({ connected: false }));
+    if (this._reconnect.state !== "idle" || this._activeShellId) return;
+    if (status.connected) {
+      this._shellRestartPending = true;
+      this._xterm?.writeln("\r\n\x1b[33m[Shell exited. Press Enter to start a new shell.]\x1b[0m");
+    } else {
+      this._onSessionConnectionLost("SSH session closed");
+    }
+  },
+
+  _bindSessionReconnect() {
+    if (this._sessionReconnectBound) return;
+    this._sessionReconnectBound = true;
+    api.onSftpConnectionLost?.(({ id, reason }) => {
+      if (id === this._sessionId) this._onSessionConnectionLost(reason);
+    });
+    window.addEventListener("online", () => {
+      if (["offline", "waiting", "failed"].includes(this._reconnect.state)) {
+        this._reconnect.attempt = 0;
+        this._attemptReconnect();
+      }
+    });
+    window.addEventListener("offline", () => {
+      if (this._reconnect.state === "waiting") this._scheduleReconnect();
+    });
+    window.addEventListener("beforeunload", () => {
+      this._closingSession = true;
+      this._clearReconnectTimers();
+    });
   },
 
   async closeTerminal() {
@@ -2614,9 +3074,9 @@ window.SFTP = {
     await this._termUploadPaths([selected]);
   },
 
-  async _termUploadPaths(paths) {
+  async _termUploadPaths(paths, remoteDir = null) {
     const id = document.getElementById("sftp-term-conn-id").value;
-    await this._uploadLocalPaths(id, paths, this._termPath, () => this.loadTermFiles());
+    await this._uploadLocalPaths(id, paths, remoteDir || this._termPath, () => this.loadTermFiles());
   },
 
   termCreateDir() { this.openRemoteCreate("terminal", "folder"); },
@@ -2629,9 +3089,9 @@ window.SFTP = {
       || document.getElementById("sftp-term-files")?.closest("aside")
       || document.getElementById("sftp-term-files");
     if (!zone) return;
-    this._bindFileDropZone(zone, async (paths) => {
-      await this._termUploadPaths(paths);
-    });
+    this._bindFileDropZone(zone, async (paths, folder) => {
+      await this._termUploadPaths(paths, folder);
+    }, { getRemoteDir: () => this._termPath, folderRowSelector: "tr[data-remote-path]" });
     const list = document.getElementById("sftp-term-files");
     if (list) this._bindRemoteListEvents(list, "terminal");
   },
