@@ -15,6 +15,7 @@
 - Files that failed because the connection dropped are retried automatically after reconnecting; success/failure counters stay correct after retries
 
 **Release**
+- Linux bundled PHP 8.3 moves to Ubuntu security build `8.3.6-0ubuntu0.24.04.14` (the `.13` packages were removed from the archive)
 - Builds updated Windows NSIS (`.exe`) and Ubuntu/Debian (`.deb`) installers
 
 ## v2.5.70
