@@ -9,6 +9,7 @@ const platform = require("./platform");
 const database = require("./database");
 const HOSTS_FILE = platform.hostsFile();
 const projectStartPromises = new Map();
+let projectNginxUpdate = Promise.resolve();
 const projectSizeCache = new Map();
 const projectSizeInflight = new Map();
 const execFileAsync = promisify(execFile);
@@ -262,10 +263,7 @@ function buildNginxConf(proj) {
     ? path.join(PROJECTS_DIR, proj.id, "www", "public")
     : path.join(PROJECTS_DIR, proj.id, "www");
 
-  const wwwDir = baseDir.replace(/\\/g, "/").replace(/ /g, "\\ ");
-
-  // Wrap trong quotes nếu có space
-  const rootDir = wwwDir.includes(" ") ? `"${wwwDir}"` : wwwDir;
+  const rootDir = `"${baseDir.replace(/\\/g, "/")}"`;
 
   // Get PHP-CGI port for this project's PHP version
   const phpPort = svc.getPhpPort(proj.phpVersion || "8.3");
@@ -394,21 +392,21 @@ async function getProjects() {
   return attachListFields(list);
 }
 
-async function createProject(data) {
-  const { name, domain, phpVersion, dbName, projectType, nodePort, tags } =
-    data;
-  const { PROJECTS_DIR, NGINX_DIR, CONFIG_FILE, MARIADB_DIR } = global.CONST;
+let pendingProjectCreation = Promise.resolve();
 
-  if (!global.STATE.isDBRunning) {
-    const svc = require("./services");
-    log.info("MariaDB not running, starting...");
-    const r = await svc.startMariaDB();
-    if (!r.success)
-      return {
-        success: false,
-        message:
-          "MariaDB not running, please start MariaDB first.",
-      };
+function createProject(data) {
+  const creation = pendingProjectCreation.then(() => createProjectUnlocked(data));
+  pendingProjectCreation = creation.catch(() => {});
+  return creation;
+}
+
+async function createProjectUnlocked(data) {
+  const { name, domain, phpVersion, dbName, projectType, nodePort, tags } = data;
+  const { PROJECTS_DIR, NGINX_DIR, CONFIG_FILE } = global.CONST;
+
+  const dbService = await svc.startMariaDB();
+  if (!dbService.success) {
+    return { success: false, message: "MariaDB failed: " + dbService.message };
   }
 
   const cfg = await fs.readJson(CONFIG_FILE);
@@ -421,9 +419,6 @@ async function createProject(data) {
   const id = dirName;
   const dir = path.join(PROJECTS_DIR, id);
 
-  await fs.ensureDir(path.join(dir, "www"));
-  await fs.ensureDir(path.join(dir, "logs"));
-  await fs.ensureDir(path.join(dir, "config"));
   const type = projectType || "php";
   const port = await svc.getFreePort(cfg.nginx.base_port || 8000);
 
@@ -447,13 +442,13 @@ async function createProject(data) {
     ...(type === "laravel" ? { laravelInstalled: false } : {}),
   };
 
-  // Create DB if MariaDB running
-  if (global.STATE.isDBRunning) {
-    try {
-      await database.mysqlExec(`CREATE DATABASE IF NOT EXISTS \`${db}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
-      log.ok(`DB created: ${db}`);
-    } catch (error) { log.warn("Create DB: " + error); }
-  }
+  const dbResult = await database.createDatabase(db);
+  if (!dbResult.success) return dbResult;
+
+  await fs.ensureDir(path.join(dir, "www"));
+  await fs.ensureDir(path.join(dir, "logs"));
+  await fs.ensureDir(path.join(dir, "config"));
+  await fs.ensureDir(path.join(NGINX_DIR, "conf", "servers"));
 
   // Write per-project nginx conf
   const nginxConfPath = path.join(NGINX_DIR, "conf", "servers", `${dom}.conf`);
@@ -622,31 +617,24 @@ async function startProjectUnlocked(id) {
     `Starting project: ${proj.name} [${proj.projectType}] port=${proj.port}`,
   );
 
-  // Ensure MariaDB
-  if (!global.STATE.isDBRunning) {
-    const r = await svc.startMariaDB();
-    if (!r.success)
-      return { success: false, message: "MariaDB failed: " + r.message };
-  }
-
-  // Ensure PHP-CGI for this project's PHP version
   const phpVersion = proj.phpVersion || "8.3";
-  if (!global.STATE.isPhpRunning) {
-    const r = await svc.startPhpCgi(phpVersion);
-    if (!r.success)
-      return { success: false, message: `PHP-CGI ${phpVersion} failed: ` + r.message };
-  } else {
-    // Start the specific version if not already running
-    await svc.startPhpCgi(phpVersion);
+  const usesPhp = proj.projectType !== "node" && proj.projectType !== "nextjs";
+  const [dbResult, phpResult] = await Promise.all([
+    svc.startMariaDB(),
+    usesPhp ? svc.startPhpCgi(phpVersion) : { success: true },
+  ]);
+  if (!dbResult.success) return { success: false, message: "MariaDB failed: " + dbResult.message };
+  if (!phpResult.success) {
+    return { success: false, message: `PHP-CGI ${phpVersion} failed: ` + phpResult.message };
   }
 
   await addHost(proj.domain);
 
   // Apply php.ini settings
   const phpIni = path.join(global.CONST.getPhpDir(phpVersion), "php.ini");
-  if (fs.existsSync(phpIni)) {
-    let ini = await fs.readFile(phpIni, "utf8");
-    ini = ini
+  if (usesPhp && await fs.pathExists(phpIni)) {
+    const previous = await fs.readFile(phpIni, "utf8");
+    const ini = previous
       .replace(
         /memory_limit\s*=.*/,
         `memory_limit = ${proj.uploadLimit ? "1G" : "1G"}`,
@@ -660,7 +648,7 @@ async function startProjectUnlocked(id) {
         `post_max_size = ${proj.uploadLimit || "2G"}`,
       )
       .replace(/max_execution_time\s*=.*/, `max_execution_time = 10000`);
-    await fs.writeFile(phpIni, ini);
+    if (ini !== previous) await fs.writeFile(phpIni, ini);
   }
 
   // Write/refresh nginx conf
@@ -672,18 +660,13 @@ async function startProjectUnlocked(id) {
   );
   await fs.writeFile(nginxConfPath, buildNginxConf(proj));
 
-  // Start or reload nginx
-  if (!global.STATE.isNginxRunning) {
-    const r = await svc.startNginx();
-    if (!r.success) {
-      return { success: false, message: "Nginx failed: " + r.message };
-    }
-  } else {
-    const r = await svc.reloadNginx();
-    if (!r.success) {
-      // Config bad - report error
-      return { success: false, message: "Nginx config error: " + r.message };
-    }
+  const nginxUpdate = projectNginxUpdate.then(() =>
+    global.STATE.isNginxRunning ? svc.reloadNginx() : svc.startNginx(),
+  );
+  projectNginxUpdate = nginxUpdate.catch(() => {});
+  const nginxResult = await nginxUpdate;
+  if (!nginxResult.success) {
+    return { success: false, message: "Nginx failed: " + nginxResult.message };
   }
 
   // Verify port actually listens

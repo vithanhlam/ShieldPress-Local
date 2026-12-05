@@ -6,7 +6,7 @@ const test = require("node:test");
 
 test("setup merges defaults and builds a user-writable Linux Nginx layout", async (t) => {
   if (process.platform !== "linux") return;
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "shieldpress-setup-"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "shieldpress setup-"));
   t.after(() => fs.remove(root));
   const data = path.join(root, "data");
   const runtime = path.join(data, "runtime");
@@ -38,6 +38,7 @@ test("setup merges defaults and builds a user-writable Linux Nginx layout", asyn
   assert.equal(config.nginx.base_port, 8000);
   assert.equal(config.projects_dir, root);
   const nginxConfig = await fs.readFile(path.join(global.CONST.NGINX_DIR, "conf", "nginx.conf"), "utf8");
+  assert.match(nginxConfig, /fastcgi_temp_path ".*shieldpress setup-.*\/fastcgi_temp";/);
   assert.match(nginxConfig, /include\s+".*servers\/\*\.conf";/);
   assert.equal(await fs.pathExists(path.join(global.CONST.NGINX_DIR, "fastcgi_params")), true);
 });

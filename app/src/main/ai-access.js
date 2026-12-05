@@ -112,7 +112,7 @@ async function getResources() {
     require("./projects").getProjects().catch(() => []),
     require("./sftp").getConnections().catch(() => ({ connections: [] })),
     require("./s3").getBuckets().catch(() => ({ buckets: [] })),
-    require("./database").listDatabases().catch((error) => ({ success: false, message: String(error) })),
+    require("./database").listDatabases({ namesOnly: true }).catch((error) => ({ success: false, message: String(error) })),
   ]);
   const projectItems = Array.isArray(projects) ? projects : (projects.projects || []);
   const connections = connectionsResult.connections || connectionsResult || [];
@@ -121,6 +121,7 @@ async function getResources() {
   const databaseNames = [...new Set([
     ...(databaseResult.databases || []),
     ...projectItems.map((project) => project.dbName).filter(Boolean),
+    ...policy.resources.filter((resource) => resource.type === "database").map((resource) => resource.id),
   ])];
   const configResources = [
     { type: "config", id: "shieldpress", name: "ShieldPress settings", scope: global.CONST.CONFIG_FILE },
@@ -138,6 +139,7 @@ async function getResources() {
   } catch {}
   return {
     success: true,
+    databaseOffline: databaseResult.offline === true,
     databaseError: databaseResult.success ? null : databaseResult.message,
     resources: [
       ...projectItems.map((project) => ({

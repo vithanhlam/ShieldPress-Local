@@ -7,7 +7,19 @@ const isLinux = process.platform === "linux";
 
 function findCommand(names) {
   for (const name of Array.isArray(names) ? names : [names]) {
-    const result = spawnSync(isWindows ? "where" : "which", [name], {
+    if (!isWindows) {
+      const candidates = name.includes("/")
+        ? [path.resolve(name)]
+        : (process.env.PATH ?? "/usr/bin:/bin").split(path.delimiter).map((dir) => path.resolve(dir, name));
+      for (const candidate of candidates) {
+        try {
+          fs.accessSync(candidate, fs.constants.X_OK);
+          if (fs.statSync(candidate).isFile()) return candidate;
+        } catch {}
+      }
+      continue;
+    }
+    const result = spawnSync("where", [name], {
       encoding: "utf8",
       windowsHide: true,
     });
@@ -74,7 +86,7 @@ function phpCgiExecutables() {
   return [...found];
 }
 
-function executable(kind, version) {
+function executable(kind, version, { systemOnly = false } = {}) {
   const { BIN_DIR, MARIADB_DIR, NGINX_DIR, getPhpDir } = global.CONST;
   const win = {
     nginx: [path.join(NGINX_DIR, "nginx.exe")],
@@ -89,7 +101,7 @@ function executable(kind, version) {
     mkcert: [path.join(BIN_DIR, "mkcert", "mkcert.exe")],
   };
   if (isWindows) return firstExisting(win[kind] || []);
-  if (version && (kind === "phpCgi" || kind === "php")) {
+  if (!systemOnly && version && (kind === "phpCgi" || kind === "php")) {
     const bundledName = kind === "phpCgi" ? "php-cgi" : "php";
     const bundled = firstExisting([path.join(getPhpDir(version), bundledName)]);
     if (bundled) {

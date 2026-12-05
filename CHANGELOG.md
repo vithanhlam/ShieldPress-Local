@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.5.73
+
+**AI Access**
+- Shows when MariaDB is offline and keeps project databases and saved database permissions visible.
+- Loads database names without scanning table statistics.
+
+**Project Startup**
+- Creating a project starts MariaDB and Nginx. PHP, WordPress, and Laravel projects also start the selected PHP-CGI version.
+- Reports database creation and service startup failures with the underlying error.
+- Handles workspace paths containing spaces in generated Nginx configuration.
+
+**Performance**
+- Runs PHP checks and the Windows Visual C++ installer asynchronously so they do not block the main process.
+- Shares concurrent MariaDB startup and PHP discovery requests to avoid duplicate work.
+
 ## v2.5.72
 
 **SFTP / Terminal**

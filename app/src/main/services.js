@@ -44,6 +44,9 @@ const kill = require("tree-kill");
 const platform = require("./platform");
 
 let mariadbProc = null;
+let mariadbStartPromise = null;
+let cppRuntimePromise = null;
+let phpVersionProbe = null;
 let phpProcs = {};    // { "8.3": [proc, proc, ...], "8.4": [...] }
 let nginxProc = null;
 let adoptedNginxPid = null;
@@ -76,9 +79,10 @@ function isPortOpen(port) {
   });
 }
 
-async function waitPort(port, secs = 25) {
+async function waitPort(port, secs = 25, hasExited = () => false) {
   for (let i = 0; i < secs; i++) {
-    if (await isPortOpen(port)) return true;
+    if (hasExited()) return false;
+    if (await isPortOpen(port)) return !hasExited();
     await delay(1000);
     if (i === 0 || i === secs - 1 || (i + 1) % 3 === 0) {
       log.info(`Waiting port ${port}... (${i + 1}/${secs})`);
@@ -202,6 +206,10 @@ async function startNginxUnlocked() {
       log.info("nginx: " + message);
     }
   });
+  nginxProc.on("error", (error) => {
+    startupError += error.message + "\n";
+    log.err("Nginx spawn error: " + error.message);
+  });
   nginxProc.on("close", (code) => {
     log.warn(`Nginx exited code=${code}`);
     if (nginxProc === currentNginxProc) {
@@ -265,9 +273,9 @@ async function reloadNginx() {
   const nginxExe = platform.executable("nginx");
   if (!nginxExe) return { success: false, message: "Nginx not found" };
   const run = (args) => spawnResult(nginxExe, args, { timeoutMs: 10000 });
-  const test = await run(["-t", "-p", NGINX_DIR, "-c", "conf/nginx.conf"]);
-  if (!test.ok) return { success: false, message: test.message };
   const masterConf = path.join(NGINX_DIR, "conf", "nginx.conf");
+  const test = await run(["-t", "-p", NGINX_DIR, "-c", masterConf]);
+  if (!test.ok) return { success: false, message: test.message };
   const reload = await run(["-s", "reload", "-p", NGINX_DIR, "-c", masterConf]);
   if (!reload.ok) return restartNginx();
   log.ok("Nginx reloaded");
@@ -303,21 +311,25 @@ function vcRedistInstallerPath() {
   return candidates.find((candidate) => candidate && fs.existsSync(candidate)) || null;
 }
 
-function ensureWindowsCppRuntime(force = false) {
+async function ensureWindowsCppRuntime(force = false) {
   if (!platform.isWindows) return { success: true, skipped: true };
+  if (cppRuntimePromise) return cppRuntimePromise;
   if (!force && windowsHasCppRuntime()) return { success: true, alreadyPresent: true };
   const exe = vcRedistInstallerPath();
   if (!exe) return { success: false, message: "Visual C++ installer was not bundled" };
+
   log.info("Installing Microsoft Visual C++ Redistributable (x64)...");
-  const result = require("child_process").spawnSync(exe, ["/install", "/quiet", "/norestart"], {
-    windowsHide: true,
-    timeout: 180000,
+  cppRuntimePromise = spawnResult(exe, ["/install", "/quiet", "/norestart"], { timeoutMs: 180000 }).then((result) => {
+    const success = vcRedistSucceeded(result.code);
+    if (success) log.ok("Visual C++ Redistributable installed");
+    else log.warn(`Visual C++ Redistributable failed: ${result.message}`);
+    return { success, status: result.code, message: result.message };
   });
-  if (result.error) return { success: false, message: result.error.message };
-  const ok = vcRedistSucceeded(result.status);
-  if (ok) log.ok("Visual C++ Redistributable installed");
-  else log.warn(`Visual C++ Redistributable exited ${result.status}`);
-  return { success: ok, status: result.status };
+  try {
+    return await cppRuntimePromise;
+  } finally {
+    cppRuntimePromise = null;
+  }
 }
 
 function buildPhpSpawnEnv(phpDir) {
@@ -333,25 +345,20 @@ function buildPhpSpawnEnv(phpDir) {
   return env;
 }
 
-function probePhpCgi(phpCgiExe, phpDir, extraArgs = []) {
-  const result = require("child_process").spawnSync(phpCgiExe, extraArgs, {
-    encoding: "utf8",
-    timeout: 8000,
-    windowsHide: true,
-    cwd: fs.existsSync(phpDir) ? phpDir : undefined,
-    env: buildPhpSpawnEnv(phpDir),
+async function probePhpCgi(phpCgiExe, phpDir, extraArgs = []) {
+  const result = await spawnResult(phpCgiExe, extraArgs, {
+    timeoutMs: 8000,
+    spawn: {
+      cwd: fs.existsSync(phpDir) ? phpDir : undefined,
+      env: buildPhpSpawnEnv(phpDir),
+    },
   });
   const output = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
-  const ok = !result.error && result.status === 0 && /PHP\s+\d+\.\d+/i.test(output);
-  let message = output;
-  if (phpDllNotFound(result.status)) {
-    message = "Missing Visual C++ Redistributable (2015-2022 x64). PHP 8.4/8.5 need VC++ 2022; PHP 8.3 needs VC++ 2019/2022.";
-  } else if (result.error) {
-    message = result.error.message;
-  } else if (!ok && !message) {
-    message = `php-cgi exited ${result.status}`;
-  }
-  return { ok, output, status: result.status, message };
+  const ok = result.ok && /PHP\s+\d+\.\d+/i.test(output);
+  const message = phpDllNotFound(result.code)
+    ? "Missing Visual C++ Redistributable (2015-2022 x64). PHP 8.4/8.5 need VC++ 2022; PHP 8.3 needs VC++ 2019/2022."
+    : output || result.message;
+  return { ok, output, status: result.code, message };
 }
 
 async function ensurePhpIni(phpDir) {
@@ -379,12 +386,22 @@ function getPhpPort(version) {
 }
 
 async function getAvailablePhpVersions() {
+  if (phpVersionProbe) return phpVersionProbe;
+  phpVersionProbe = discoverPhpVersions();
+  try {
+    return await phpVersionProbe;
+  } finally {
+    phpVersionProbe = null;
+  }
+}
+
+async function discoverPhpVersions() {
   if (platform.isLinux) {
     const versions = new Set();
     const warned = getAvailablePhpVersions._warned || (getAvailablePhpVersions._warned = new Set());
     for (const phpCgi of platform.phpCgiExecutables()) {
       const phpDir = path.dirname(phpCgi);
-      const result = probePhpCgi(phpCgi, phpDir, ["-v"]);
+      const result = await probePhpCgi(phpCgi, phpDir, ["-v"]);
       const match = result.output.match(/PHP\s+(\d+\.\d+)/i);
       if (result.ok && match) versions.add(match[1]);
       else if (!result.ok && !warned.has(phpCgi)) {
@@ -403,7 +420,7 @@ async function getAvailablePhpVersions() {
       if (!e.isDirectory()) continue;
       const cgiExe = path.join(PHP_BASE_DIR, e.name, "php-cgi.exe");
       if (!fs.existsSync(cgiExe)) continue;
-      const probe = probePhpCgi(cgiExe, path.join(PHP_BASE_DIR, e.name), ["-v"]);
+      const probe = await probePhpCgi(cgiExe, path.join(PHP_BASE_DIR, e.name), ["-v"]);
       if (!probe.ok) {
         log.warn(`PHP ${e.name} binary is present but php-cgi -v failed: ${probe.message}`);
       }
@@ -434,12 +451,6 @@ async function startPhpCgiUnlocked(version) {
 
   if (phpProcs[version] && phpProcs[version].length > 0) return { success: true };
 
-  const phpCgiExe = platform.executable("phpCgi", version);
-  if (!phpCgiExe) {
-    log.err(`PHP-CGI not found for PHP ${version}`);
-    return { success: false, message: `PHP-CGI ${version} not found.` };
-  }
-
   if (await isPortOpen(port)) {
     phpProcs[version] = [{ pid: null, port }];
     global.STATE.isPhpRunning = true;
@@ -448,13 +459,29 @@ async function startPhpCgiUnlocked(version) {
     return { success: true };
   }
 
+  const bundled = path.join(phpDir, "php-cgi");
+  let phpCgiExe = platform.isLinux && await fs.pathExists(bundled)
+    ? bundled
+    : platform.executable("phpCgi", version, { systemOnly: true });
+  if (!phpCgiExe) {
+    log.err(`PHP-CGI not found for PHP ${version}`);
+    return { success: false, message: `PHP-CGI ${version} not found.` };
+  }
+
   const phpIni = await ensurePhpIni(phpDir);
-  ensureWindowsCppRuntime();
-  let binaryProbe = probePhpCgi(phpCgiExe, phpDir, ["-v", "-n"]);
+  await ensureWindowsCppRuntime();
+  let binaryProbe = await probePhpCgi(phpCgiExe, phpDir, ["-v", "-n"]);
+  if (!binaryProbe.ok && platform.isLinux && phpCgiExe === bundled) {
+    const fallback = platform.executable("phpCgi", version, { systemOnly: true });
+    if (fallback) {
+      phpCgiExe = fallback;
+      binaryProbe = await probePhpCgi(phpCgiExe, phpDir, ["-v", "-n"]);
+    }
+  }
   if (!binaryProbe.ok && phpDllNotFound(binaryProbe.status)) {
     log.warn(`PHP ${version} needs the Visual C++ runtime — installing it now`);
-    const redist = ensureWindowsCppRuntime(true);
-    if (redist.success) binaryProbe = probePhpCgi(phpCgiExe, phpDir, ["-v", "-n"]);
+    const redist = await ensureWindowsCppRuntime(true);
+    if (redist.success) binaryProbe = await probePhpCgi(phpCgiExe, phpDir, ["-v", "-n"]);
   }
   if (!binaryProbe.ok) {
     log.err(`PHP ${version} binary probe failed: ${binaryProbe.message}`);
@@ -464,7 +491,7 @@ async function startPhpCgiUnlocked(version) {
 
   let skipIni = false;
   if (fs.existsSync(phpIni)) {
-    const iniProbe = probePhpCgi(phpCgiExe, phpDir, ["-v", "-c", phpIni]);
+    const iniProbe = await probePhpCgi(phpCgiExe, phpDir, ["-v", "-c", phpIni]);
     if (!iniProbe.ok) {
       skipIni = true;
       log.warn(`PHP ${version} php.ini probe failed, starting without it: ${iniProbe.message}`);
@@ -485,7 +512,8 @@ async function startPhpCgiUnlocked(version) {
   phpStopping.delete(version);
   const generation = (phpStartGeneration[version] = (phpStartGeneration[version] || 0) + 1);
   let crashLog = "";
-  let processExited = null;
+  let processExited = false;
+  let exitCode = null;
   const env = buildPhpSpawnEnv(phpDir);
 
   const w = spawn(phpCgiExe, args, {
@@ -502,9 +530,14 @@ async function startPhpCgiUnlocked(version) {
     crashLog += text + "\n";
     log.warn(`PHP ${version}: ${text}`);
   });
-  w.on("error", (err) => log.err(`PHP ${version} spawn error: ` + err.message));
+  w.on("error", (err) => {
+    processExited = true;
+    crashLog += err.message + "\n";
+    log.err(`PHP ${version} spawn error: ` + err.message);
+  });
   w.on("close", (code) => {
-    processExited = code;
+    processExited = true;
+    exitCode = code;
     if (phpStopping.has(version)) return;
     if (phpStartGeneration[version] !== generation) return;
     if (phpStartPromises[version]) return;
@@ -532,11 +565,12 @@ async function startPhpCgiUnlocked(version) {
 
   let ready = false;
   for (let i = 0; i < 16; i++) {
-    if (await isPortOpen(port)) {
+    if (processExited) break;
+    if (await isPortOpen(port) && !processExited) {
       ready = true;
       break;
     }
-    if (processExited !== null) break;
+    if (processExited) break;
     await delay(500);
     if (i === 0 || i === 15 || (i + 1) % 4 === 0) {
       log.info(`Waiting PHP ${version} on :${port}... (${i + 1}/16)`);
@@ -555,7 +589,7 @@ async function startPhpCgiUnlocked(version) {
   phpStartGeneration[version] += 1;
   for (const worker of workers) await killProc(worker);
   phpStopping.delete(version);
-  const fatal = phpDllNotFound(processExited)
+  const fatal = phpDllNotFound(exitCode)
     ? "Missing Visual C++ Redistributable (2015-2022 x64). Install it, then retry PHP 8.3/8.4/8.5."
     : (crashLog.trim() || binaryProbe.message || `did not bind 127.0.0.1:${port}`);
   log.err(`PHP-CGI ${version} failed to start: ${fatal}`);
@@ -673,9 +707,8 @@ function runMariaDbClient(port, sql) {
   return spawnResult(client, [...require("./database").connectionArgs(), "-P", String(port), "-e", sql], { timeoutMs: 15000 });
 }
 
-async function initMariaDB() {
+async function initMariaDB(mysqld) {
   const { MARIADB_DIR, MYSQL_DATA } = global.CONST;
-  const mysqld = await runnableMariaDbServer();
   const mysqlPriv = path.join(MYSQL_DATA, "mysql");
   if (fs.existsSync(mysqlPriv)) {
     log.info("MariaDB already initialized");
@@ -700,6 +733,7 @@ async function initMariaDB() {
       log.err("MariaDB init timed out");
       resolve(fs.existsSync(mysqlPriv));
     }, 60000);
+    proc.stdout.resume();
     proc.stderr.on("data", (d) => log.info("init: " + d.toString().trim()));
     proc.on("error", (error) => {
       clearTimeout(timer);
@@ -726,29 +760,35 @@ async function getMariaDBPort() {
 }
 
 async function startMariaDB() {
+  if (mariadbStartPromise) return mariadbStartPromise;
+  mariadbStartPromise = startMariaDBUnlocked();
+  try {
+    return await mariadbStartPromise;
+  } finally {
+    mariadbStartPromise = null;
+  }
+}
+
+async function startMariaDBUnlocked() {
   const { MARIADB_DIR, MYSQL_DATA, LOGS_DIR } = global.CONST;
-  if (global.STATE.isDBRunning)
-    return { success: true, message: "Already running" };
+  const port = await getMariaDBPort();
+  if (await isPortOpen(port)) {
+    if (global.STATE.isDBRunning) return { success: true, message: "Already running" };
+    const connection = await runMariaDbClient(port, "SELECT 1");
+    global.STATE.isDBRunning = connection.ok;
+    return connection.ok
+      ? { success: true, message: `Already on ${port}` }
+      : { success: false, message: connection.message };
+  }
+  global.STATE.isDBRunning = false;
 
   const mysqld = await runnableMariaDbServer();
   if (!mysqld) return { success: false, message: "MariaDB server not found. Install mariadb-server." };
 
-  const port = await getMariaDBPort();
-  if (await isPortOpen(port)) {
-    global.STATE.isDBRunning = true;
-    return { success: true, message: `Already on ${port}` };
-  }
-
-  // Kill any stray mysqld.exe that may have a port bound but not accepting connections
-  if (platform.isWindows) {
-    await windowsTaskkill("mysqld.exe");
-    await delay(800);
-  }
-
   // Ensure data dir exists before init (safety net in case setup.init() was skipped)
   await fs.ensureDir(MYSQL_DATA);
 
-  if (!(await initMariaDB())) return { success: false, message: "Init failed" };
+  if (!(await initMariaDB(mysqld))) return { success: false, message: "Init failed" };
 
   await fs.ensureDir(MARIADB_DIR);
   const myIni = path.join(MARIADB_DIR, platform.isWindows ? "my.ini" : "my.cnf");
@@ -761,7 +801,7 @@ async function startMariaDB() {
       `[mysqld]\n` +
         `port=${port}\n` +
         `bind-address=127.0.0.1\n` +
-        `datadir=${dataFwd}\n` +
+        `datadir="${dataFwd}"\n` +
         (platform.isLinux ? `socket=${path.join(MARIADB_DIR, "mariadb.sock")}\npid-file=${path.join(MARIADB_DIR, "mariadb.pid")}\n` : "") +
         `character-set-server=utf8mb4\n` +
         `collation-server=utf8mb4_unicode_ci\n` +
@@ -784,7 +824,7 @@ async function startMariaDB() {
       return ini.match(re) ? ini.replace(re, `$1${val}`) : ini;
     };
     ini = setIni("port", port);
-    ini = setIni("datadir", dataFwd);
+    ini = setIni("datadir", `"${dataFwd}"`);
     // Older builds could leave authentication disabled. The bundled Windows
     // database is initialized with root/root, so restore normal grant checks.
     ini = ini.replace(/^\s*skip-grant-tables\s*(?:\r?\n|$)/gim, "");
@@ -822,6 +862,7 @@ async function startMariaDB() {
     ...WIN_SPAWN,
   });
   const currentMariaDbProc = mariadbProc;
+  let startupError = "";
   mariadbProc.stdout.on("data", (d) => {
     const t = d.toString().trim();
     if (t) log.info("db: " + t);
@@ -830,8 +871,13 @@ async function startMariaDB() {
     const t = d.toString().trim();
     if (t) {
       log.info("db: " + t);
+      startupError = t;
       fs.appendFile(errLog, t + "\n").catch(() => {});
     }
+  });
+  mariadbProc.on("error", (error) => {
+    startupError = error.message;
+    log.err("MariaDB spawn error: " + error.message);
   });
   mariadbProc.on("close", (code) => {
     log.warn(`MariaDB exited code=${code}`);
@@ -841,23 +887,23 @@ async function startMariaDB() {
     }
   });
 
-  const ready = await waitPort(port, 30);
-  if (ready) {
-    if (platform.isLinux) {
-      const connection = await runMariaDbClient(port, "SELECT 1");
-      if (!connection.ok) {
-        return { success: false, message: `MariaDB started but root authentication failed. Check the saved root password: ${connection.message || "Connection failed"}` };
-      }
-    }
-    global.STATE.isDBRunning = true;
-    log.ok(`MariaDB running on :${port}`);
-    return { success: true, message: "MariaDB started" };
+  const ready = await waitPort(port, 30, () => mariadbProc !== currentMariaDbProc);
+  if (!ready) {
+    if (mariadbProc === currentMariaDbProc) await killProc(currentMariaDbProc);
+    return { success: false, message: startupError || `Timeout. Check ${errLog}` };
   }
-  return { success: false, message: `Timeout. Check ${errLog}` };
+
+  const connection = await runMariaDbClient(port, "SELECT 1");
+  if (!connection.ok || mariadbProc !== currentMariaDbProc) {
+    return { success: false, message: connection.message || startupError || "MariaDB exited during startup" };
+  }
+  global.STATE.isDBRunning = true;
+  log.ok(`MariaDB running on :${port}`);
+  return { success: true, message: "MariaDB started" };
 }
 
 async function stopMariaDB() {
-  const { MARIADB_DIR } = global.CONST;
+  if (mariadbStartPromise) await mariadbStartPromise.catch(() => {});
   if (mariadbProc) {
     const mysqladmin = platform.executable("mysqladmin");
     if (mysqladmin) {

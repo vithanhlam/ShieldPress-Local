@@ -69,6 +69,13 @@ window.AIAccess = {
       const [policy, result] = await Promise.all([api.aiAccessGetPolicy(), api.aiAccessGetResources()]);
       this.policy = policy;
       this.resources = result.resources || [];
+      const databaseStatus = document.getElementById("ai-database-status");
+      if (databaseStatus) {
+        databaseStatus.hidden = !result.databaseOffline;
+        databaseStatus.textContent = result.databaseOffline
+          ? "MariaDB is stopped. Start it and reload to discover standalone databases."
+          : "";
+      }
       if (result.databaseError) toast("Could not load local databases: " + result.databaseError, "error");
       document.getElementById("ai-enabled").checked = !!policy.enabled;
       document.getElementById("ai-require-approval").checked = policy.requireApproval !== false;

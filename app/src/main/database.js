@@ -89,7 +89,7 @@ async function createDatabase(dbName) {
   }
   try {
     await mysqlExec(
-      `CREATE DATABASE IF NOT EXISTS \`${dbName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
+      `CREATE DATABASE IF NOT EXISTS \`${String(dbName).replace(/`/g, "``")}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
     );
     log.ok(`DB created: ${dbName}`);
     return { success: true };
@@ -98,7 +98,13 @@ async function createDatabase(dbName) {
   }
 }
 
-async function listDatabases() {
+async function listDatabases({ namesOnly = false } = {}) {
+  if (namesOnly) {
+    const svc = require("./services");
+    if (!(await svc.isPortOpen(await svc.getMariaDBPort()))) {
+      return { success: true, databases: [], offline: true };
+    }
+  }
   try {
     const out = await mysqlExec("SHOW DATABASES");
     const skip = ["information_schema", "performance_schema", "mysql", "sys"];
@@ -107,6 +113,7 @@ async function listDatabases() {
       .slice(1)
       .map((l) => l.trim())
       .filter((l) => l && !skip.includes(l));
+    if (namesOnly) return { success: true, databases: dbs };
     const statsOutput = await mysqlExec(
       "SELECT TABLE_SCHEMA,COUNT(*),COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) " +
       "FROM information_schema.TABLES GROUP BY TABLE_SCHEMA",

@@ -41,7 +41,18 @@ function register(ipcMain, shell, dialog) {
   ipcMain.handle("get-projects", () => proj.getProjects());
   ipcMain.handle("get-project-size", (_e, id) => proj.getProjectSize(id));
   ipcMain.handle("get-project-sizes", (_e, ids) => proj.getProjectSizes(ids));
-  ipcMain.handle("create-project", (e, d) => proj.createProject(d));
+  ipcMain.handle("create-project", async (_event, data) => {
+    const result = await proj.createProject(data);
+    if (!result.success) return result;
+    try {
+      const started = await proj.startProject(result.project.id);
+      if (started.success) result.project.status = "running";
+      else result.startError = started.message;
+    } catch (error) {
+      result.startError = error.message;
+    }
+    return result;
+  });
   ipcMain.handle("delete-project", (e, id) => proj.deleteProject(id));
   ipcMain.handle("start-project", (e, id) => proj.startProject(id));
   ipcMain.handle("open-project-website", async (_e, id) => {

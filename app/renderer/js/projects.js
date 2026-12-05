@@ -901,26 +901,24 @@ window.CreateProject = {
       .map((t) => t.trim())
       .filter(Boolean);
 
-    const r = await api.createProject({
-      name,
-      domain,
-      phpVersion,
-      dbName,
-      projectType,
-      tags,
-    });
-
-    if (btn) {
-      btn.disabled = false;
-      btn.innerHTML = '<i class="fas fa-plus"></i> Create';
-    }
-
-    if (r.success) {
-      toast(`Created: ${r.project.name} (port ${r.project.port})`, "success");
+    try {
+      const r = await api.createProject({ name, domain, phpVersion, dbName, projectType, tags });
+      if (!r.success) {
+        toast("Create failed: " + (r.message || "Unknown error"), "error");
+        return;
+      }
+      if (r.startError) toast("Project created, but startup failed: " + r.startError, "warn");
+      else toast(`Created: ${r.project.name} (port ${r.project.port})`, "success");
       closeModal("m-create");
+      if (typeof refreshServiceStatus === "function") refreshServiceStatus();
       await Projects.load();
-    } else {
-      toast("Create failed: " + (r.message || "Unknown error"), "error");
+    } catch (error) {
+      toast("Create failed: " + error.message, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fas fa-plus"></i> Create';
+      }
     }
   },
 };

@@ -1,5 +1,8 @@
 // src/main/setup.js
 const fs = require("fs-extra");
+const { execFile } = require("child_process");
+const { promisify } = require("util");
+const execFileAsync = promisify(execFile);
 const path = require("path");
 const log = require("./logger");
 const { CONST } = global;
@@ -68,19 +71,18 @@ async function linuxPhpCgiWorks(phpDir) {
   const phpCgi = path.join(phpDir, "php-cgi");
   if (!(await fs.pathExists(phpCgi))) return false;
   try {
-    const { spawnSync } = require("child_process");
     const libDir = path.join(phpDir, "lib");
     const env = { ...process.env };
     if (await fs.pathExists(libDir)) {
       env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${libDir}:${env.LD_LIBRARY_PATH}` : libDir;
     }
-    const result = spawnSync(phpCgi, ["-v"], {
+    const result = await execFileAsync(phpCgi, ["-v"], {
       encoding: "utf8",
       timeout: 5000,
       env,
       cwd: phpDir,
     });
-    return !result.error && result.status === 0 && /PHP\s+\d+\.\d+/i.test(`${result.stdout || ""}\n${result.stderr || ""}`);
+    return /PHP\s+\d+\.\d+/i.test(`${result.stdout || ""}\n${result.stderr || ""}`);
   } catch {
     return false;
   }
@@ -329,7 +331,7 @@ async function ensureLinuxNginxLayout() {
   // not consistently from -p across Linux distributions. Use an absolute
   // quoted glob so every per-project server is actually loaded.
   const serverGlob = path.join(serversDir, "*.conf").replace(/\\/g, "/");
-  const content = `worker_processes 1;\npid logs/nginx.pid;\nerror_log logs/error.log;\nevents { worker_connections 1024; }\nhttp {\n    ${includeMime}\n    sendfile on;\n    client_body_temp_path ${tempPath}/client_body_temp;\n    proxy_temp_path ${tempPath}/proxy_temp;\n    fastcgi_temp_path ${tempPath}/fastcgi_temp;\n    uwsgi_temp_path ${tempPath}/uwsgi_temp;\n    scgi_temp_path ${tempPath}/scgi_temp;\n    include "${serverGlob}";\n}\n`;
+  const content = `worker_processes 1;\npid logs/nginx.pid;\nerror_log logs/error.log;\nevents { worker_connections 1024; }\nhttp {\n    ${includeMime}\n    sendfile on;\n    client_body_temp_path "${tempPath}/client_body_temp";\n    proxy_temp_path "${tempPath}/proxy_temp";\n    fastcgi_temp_path "${tempPath}/fastcgi_temp";\n    uwsgi_temp_path "${tempPath}/uwsgi_temp";\n    scgi_temp_path "${tempPath}/scgi_temp";\n    include "${serverGlob}";\n}\n`;
   await fs.writeFile(master, content, "utf8");
   await fs.writeFile(path.join(NGINX_DIR, "fastcgi_params"),
     "fastcgi_param QUERY_STRING $query_string;\n" +
@@ -516,7 +518,7 @@ async function patchNginxConf() {
   if (!content.includes("client_body_temp_path")) {
     content = content.replace(
       /http\s*\{/,
-      `http {\n    client_body_temp_path  ${tempPath}/client_body_temp;\n    proxy_temp_path        ${tempPath}/proxy_temp;\n    fastcgi_temp_path      ${tempPath}/fastcgi_temp;\n`,
+      `http {\n    client_body_temp_path  "${tempPath}/client_body_temp";\n    proxy_temp_path        "${tempPath}/proxy_temp";\n    fastcgi_temp_path      "${tempPath}/fastcgi_temp";\n`,
     );
     await fs.writeFile(confPath, content);
     log.ok("nginx.conf patched with temp paths");

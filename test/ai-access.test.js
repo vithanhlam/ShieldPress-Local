@@ -26,6 +26,15 @@ test("AI Access discovers standalone databases and reports connection failures",
   const failed = await ai.getResources();
   assert.equal(failed.databaseError, "Access denied");
   assert.equal(failed.resources.filter((r) => r.type === "database").length, 1);
+
+  listing.mock.restore();
+  const services = require("../app/src/main/services");
+  t.mock.method(services, "isPortOpen", async () => false);
+  await ai.savePolicy({ resources: [{ type: "database", id: "standalone", name: "standalone", scope: "standalone" }] });
+  const offline = await ai.getResources();
+  assert.equal(offline.databaseOffline, true);
+  assert.equal(offline.databaseError, null);
+  assert.deepEqual(offline.resources.filter((r) => r.type === "database").map((r) => r.id), ["shared", "standalone"]);
 });
 
 test("AI Access policy defaults closed and enforces safety invariants", async (t) => {
