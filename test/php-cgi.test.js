@@ -22,3 +22,41 @@ test("treats Visual C++ installer success, already-installed, and reboot-needed 
   assert.equal(vcRedistSucceeded(3010), true);
   assert.equal(vcRedistSucceeded(1603), false);
 });
+
+test("Windows PHP ini keeps installed DLLs and removes Linux-only load directives", (t) => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "shieldpress-ini-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "ext"));
+  for (const name of ["mysqli", "pdo_mysql", "opcache"]) {
+    fs.writeFileSync(path.join(root, "ext", `php_${name}.dll`), "");
+  }
+  const { cleanWindowsPhpIni } = require("../app/src/main/php-ini");
+  const source = [
+    "[PHP]", "extension=bcmath", "extension=posix", "extension=xml",
+    "extension=mysqli", 'extension="php_pdo_mysql.dll"',
+    "zend_extension=php_opcache.dll", 'extension="C:/Custom/php_custom.dll"',
+    "memory_limit=512M",
+  ].join("\n");
+  assert.equal(cleanWindowsPhpIni(source, root), [
+    "[PHP]", "extension=mysqli", 'extension="php_pdo_mysql.dll"',
+    "zend_extension=php_opcache.dll", 'extension="C:/Custom/php_custom.dll"',
+    "memory_limit=512M",
+  ].join("\n"));
+});
+
+test("Linux PHP ini keeps shared objects and ignores Windows-only or built-in modules", (t) => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "shieldpress-linux-ini-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "ext"));
+  for (const name of ["mysqli.so", "pdo_mysql.so", "php_ffi.dll", "openssl.so"]) {
+    fs.writeFileSync(path.join(root, "ext", name), "");
+  }
+  fs.writeFileSync(path.join(root, ".shieldpress-php-builtins"), "openssl\n");
+  const { cleanLinuxPhpIni } = require("../app/src/main/php-ini");
+  const ini = "extension=mysqli\nextension=php_pdo_mysql.dll\nextension=ffi\nextension=openssl\nmemory_limit=512M\n";
+  assert.equal(cleanLinuxPhpIni(ini, root), "extension=mysqli\nextension=pdo_mysql.so\nmemory_limit=512M\n");
+});

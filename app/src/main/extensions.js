@@ -120,7 +120,7 @@ async function getExtensions(phpVersion) {
 
   // Check ionCube
   const ioncubeDll = findIoncubeDll(phpDir, phpVersion);
-  const ioncubeEnabled = await isExtensionEnabled(phpIni, "ioncube");
+  const ioncubeEnabled = !!ioncubeDll && await isExtensionEnabled(phpIni, "ioncube");
   extensions.push({
     id: "ioncube",
     name: "ionCube Loader",
@@ -139,8 +139,8 @@ async function getExtensions(phpVersion) {
   for (const ext of ALL_EXTENSIONS) {
     const modulePath = findExtensionFile(extDir, ext);
     const installed = !!modulePath || loadedModules.has(ext.id);
-    const enabled = await isExtensionEnabled(phpIni, ext.id, ext.zend)
-      || (!modulePath && loadedModules.has(ext.id));
+    const enabled = installed && (await isExtensionEnabled(phpIni, ext.id, ext.zend)
+      || (!modulePath && loadedModules.has(ext.id)));
     knownDlls.add(ext.dll.toLowerCase());
     knownIds.add(ext.id);
     extensions.push({
@@ -160,6 +160,7 @@ async function getExtensions(phpVersion) {
   if (fs.existsSync(extDir)) {
     const files = await fs.readdir(extDir);
     for (const file of files) {
+      if (file === ioncubeLoaderFileName(phpVersion)) continue;
       const extId = parseExtensionFileName(file);
       if (!extId || knownIds.has(extId) || knownDlls.has(file.toLowerCase())) continue;
       const enabled = await isExtensionEnabled(phpIni, extId, false);
@@ -183,19 +184,16 @@ async function getExtensions(phpVersion) {
 }
 
 function findExtensionFile(extDir, ext) {
-  const candidates = [
-    path.join(extDir, ext.dll),
-    path.join(extDir, `${ext.id}.so`),
-    path.join(extDir, `php_${ext.id}.dll`),
-  ];
-  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+  const file = platform.isWindows ? ext.dll || `php_${ext.id}.dll` : `${ext.id}.so`;
+  const candidate = path.join(extDir, file);
+  return fs.existsSync(candidate) ? candidate : null;
 }
 
 function parseExtensionFileName(file) {
-  if (file.startsWith("php_") && file.endsWith(".dll")) {
+  if (platform.isWindows && file.startsWith("php_") && file.endsWith(".dll")) {
     return file.replace(/^php_/, "").replace(/\.dll$/, "");
   }
-  if (file.endsWith(".so") && !file.includes(".debug")) {
+  if (platform.isLinux && file.endsWith(".so") && !file.includes(".debug")) {
     return file.replace(/\.so$/, "");
   }
   return null;
@@ -206,7 +204,17 @@ function listLoadedPhpModules(phpDir, phpIni) {
   if (!fs.existsSync(phpBin)) return new Set();
   const args = ["-m"];
   if (phpIni && fs.existsSync(phpIni)) args.unshift("-c", phpIni);
-  const result = spawnSync(phpBin, args, { encoding: "utf8", timeout: 8000, windowsHide: true });
+  const env = { ...process.env };
+  if (platform.isLinux) {
+    env.PHP_INI_SCAN_DIR = "";
+    const libDir = path.join(phpDir, "lib");
+    if (fs.existsSync(libDir)) {
+      env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${libDir}:${env.LD_LIBRARY_PATH}` : libDir;
+    }
+  }
+  const result = spawnSync(phpBin, args, {
+    encoding: "utf8", timeout: 8000, windowsHide: true, env, cwd: phpDir,
+  });
   const output = `${result.stdout || ""}\n${result.stderr || ""}`;
   const loaded = new Set();
   for (const raw of output.split(/\r?\n/)) {
@@ -219,12 +227,11 @@ function listLoadedPhpModules(phpDir, phpIni) {
 }
 
 function findIoncubeDll(phpDir, phpVersion) {
+  const loader = ioncubeLoaderFileName(phpVersion);
   const possiblePaths = [
-    path.join(phpDir, "ext", `ioncube_loader_win_${phpVersion}.dll`),
-    path.join(phpDir, "ioncube", `ioncube_loader_win_${phpVersion}.dll`),
-    path.join(phpDir, `ioncube_loader_win_${phpVersion}.dll`),
-    path.join(phpDir, "ext", `ioncube_loader_lin_${phpVersion}.so`),
-    path.join(phpDir, "ioncube", `ioncube_loader_lin_${phpVersion}.so`),
+    path.join(phpDir, "ext", loader),
+    path.join(phpDir, "ioncube", loader),
+    path.join(phpDir, loader),
   ];
   for (const p of possiblePaths) {
     if (fs.existsSync(p)) return p;
@@ -260,6 +267,19 @@ async function toggleExtension({ phpVersion, extId, enable }) {
   let ini = stripBom(await fs.readFile(phpIni, "utf8"));
   const extDef = ALL_EXTENSIONS.find((e) => e.id === extId);
   const isZend = extId === "ioncube" || extDef?.zend;
+  if (extId !== "ioncube") {
+    const modulePath = findExtensionFile(path.join(phpDir, "ext"), extDef || { id: extId });
+    if (!modulePath) {
+      const loaded = listLoadedPhpModules(phpDir, phpIni);
+      if (loaded.has(extId) && enable) return { success: true };
+      if (loaded.has(extId) && !await isExtensionEnabled(phpIni, extId, isZend)) {
+        return { success: false, message: "This PHP extension is built into the runtime." };
+      }
+      if (enable) {
+        return { success: false, message: "This PHP extension is not installed for the current platform." };
+      }
+    }
+  }
 
   if (extId === "ioncube") {
     const dllPath = findIoncubeDll(phpDir, phpVersion);
@@ -539,7 +559,8 @@ async function addPhpVersion({ version, sourcePath }) {
   const { PHP_BASE_DIR } = global.CONST;
   const targetDir = path.join(PHP_BASE_DIR, version);
 
-  if (fs.existsSync(path.join(targetDir, "php-cgi.exe"))) {
+  const cgiName = platform.isWindows ? "php-cgi.exe" : "php-cgi";
+  if (fs.existsSync(path.join(targetDir, cgiName))) {
     return { success: false, message: `PHP ${version} already exists` };
   }
 
@@ -547,15 +568,18 @@ async function addPhpVersion({ version, sourcePath }) {
     return { success: false, message: "Source path not found. Please provide a valid path to a PHP installation folder." };
   }
 
-  // Verify source has php-cgi.exe
-  const srcCgi = path.join(sourcePath, "php-cgi.exe");
+  // Verify that the source includes a CGI executable for this platform.
+  const srcCgi = path.join(sourcePath, cgiName);
   if (!fs.existsSync(srcCgi)) {
-    return { success: false, message: "php-cgi.exe not found in source folder. Please provide a valid PHP installation." };
+    return { success: false, message: `${cgiName} not found in source folder. Please provide a PHP installation for this platform.` };
   }
 
   try {
     await fs.ensureDir(targetDir);
-    await fs.copy(sourcePath, targetDir, { overwrite: true });
+    await fs.copy(sourcePath, targetDir, {
+      overwrite: true,
+      filter: (entry) => platform.isPhpRuntimeFile(entry),
+    });
 
     // Set up php.ini if not present
     const phpIni = path.join(targetDir, "php.ini");
@@ -570,6 +594,8 @@ async function addPhpVersion({ version, sourcePath }) {
       const extDir = path.join(targetDir, "ext").replace(/\\/g, "/");
       ini = ini.replace(/^\s*;?\s*extension_dir\s*=.*/gm, "");
       ini = `extension_dir = "${extDir}"\n` + ini;
+      const { cleanWindowsPhpIni, cleanLinuxPhpIni } = require("./php-ini");
+      ini = platform.isWindows ? cleanWindowsPhpIni(ini, targetDir) : cleanLinuxPhpIni(ini, targetDir);
       await fs.writeFile(phpIni, ini, "utf8");
     }
 

@@ -1,7 +1,7 @@
 {
   "name": "shieldpresslocal",
   "productName": "ShieldPress Local",
-  "version": "2.5.74",
+  "version": "2.5.75",
   "description": "ShieldPress Local Development Environment Manager",
   "main": "app/main.js",
   "author": {
@@ -13,7 +13,7 @@
   "scripts": {
     "start": "electron . --no-sandbox",
     "dev": "electron . --no-sandbox",
-    "pack": "electron-builder --dir",
+    "pack": "node scripts/pack.js",
     "dist:win": "bash scripts/build-windows.sh",
     "dist:linux": "bash scripts/build-linux.sh",
     "test": "node --test test/*.test.js"
@@ -49,6 +49,9 @@
       "app/**",
       "scripts/shieldpress-mcp.js",
       "assets/**",
+      "!assets/php/**",
+      "!assets/vc_redist.x64.exe",
+      "!assets/phpmyadmin-shieldpress.php",
       "package.json",
       "node_modules/monaco-editor/min/**",
       "node_modules/@xterm/**"
@@ -59,7 +62,7 @@
         "to": "shieldpress-mcp.js"
       },
       {
-        "from": "bin",
+        "from": ".build-runtime/windows/bin",
         "to": "bin"
       },
       {

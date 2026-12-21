@@ -99,21 +99,35 @@ wrap_php_binaries() {
 #!/bin/sh
 DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$DIR/$(basename "$0").bin" -d "extension_dir=$DIR/ext" "$@"
+export PHPRC="$DIR"
+export PHP_INI_SCAN_DIR=""
+exec "$DIR/$(basename "$0").bin" -d "extension_dir=\"$DIR/ext\"" "$@"
 EOF
     chmod 0755 "${php_dir}/${name}"
   done
 }
 
 mkdir -p "${OUT_DIR}"
-install_php_series "8.3" "8.3.6-0ubuntu0.24.04.14" "20230831" "${PROJECT_DIR}/assets/php83.ini"
+install_php_series "8.3" "8.3.6-0ubuntu0.24.04.14" "20230831" "${PROJECT_DIR}/assets/php/linux/php83.ini"
 vendor_compat_libs "${OUT_DIR}/8.3"
 wrap_php_binaries "${OUT_DIR}/8.3"
 # 8.4 builds the upstream security release; 8.5 uses the Ubuntu LTS package.
 # Do not use newer archive builds that link libssl.so.4 — they fail to start on 26.04.
 bash "${PROJECT_DIR}/scripts/build-linux-php84.sh" "${OUT_DIR}/8.4"
-install_php_series "8.5" "8.5.4-0ubuntu1" "20250925" "${PROJECT_DIR}/assets/php85.ini"
+install_php_series "8.5" "8.5.4-0ubuntu1" "20250925" "${PROJECT_DIR}/assets/php/linux/php85.ini"
+wrap_php_binaries "${OUT_DIR}/8.5"
 # Record the exact package build so workspace sync can invalidate stale runtimes.
 printf '%s\n' "8.5.4-0ubuntu1" > "${OUT_DIR}/8.5/.shieldpress-php-source"
 printf '%s\n' "8.3.6-0ubuntu0.24.04.14" > "${OUT_DIR}/8.3/.shieldpress-php-source"
+node - "${PROJECT_DIR}" "${OUT_DIR}" <<'JS'
+const fs = require("fs");
+const path = require("path");
+const [project, root] = process.argv.slice(2);
+const { cleanLinuxPhpIni } = require(path.join(project, "app/src/main/php-ini"));
+for (const version of ["8.3", "8.4", "8.5"]) {
+  const phpDir = path.join(root, version);
+  const iniFile = path.join(phpDir, "php.ini");
+  fs.writeFileSync(iniFile, cleanLinuxPhpIni(fs.readFileSync(iniFile, "utf8"), phpDir));
+}
+JS
 echo "Prepared PHP runtimes in ${OUT_DIR}"

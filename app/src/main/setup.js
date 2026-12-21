@@ -5,6 +5,7 @@ const { promisify } = require("util");
 const execFileAsync = promisify(execFile);
 const path = require("path");
 const log = require("./logger");
+const platform = require("./platform");
 const { CONST } = global;
 
 const DEFAULT_CONFIG = {
@@ -132,7 +133,11 @@ async function ensureLinuxPhpRuntime() {
         const target = path.join(targetDir, file.name);
         // Preserve settings edited through ShieldPress across application updates.
         if (file.name === "php.ini" && await fs.pathExists(target)) continue;
-        await fs.copy(source, target, { overwrite: true });
+        await fs.copy(source, target, {
+          overwrite: true,
+          // Older development trees contain Windows binaries alongside Linux PHP.
+          filter: (entry) => platform.isPhpRuntimeFile(entry),
+        });
       }
       await fs.writeFile(marker, expectedMarker + "\n", "utf8");
       if (expectedSource.trim()) {
@@ -149,13 +154,7 @@ async function syncLinuxPhpExtensionDir(phpDir) {
   const extDir = path.join(phpDir, "ext");
   if (!(await fs.pathExists(phpIni)) || !(await fs.pathExists(extDir))) return;
   let ini = await fs.readFile(phpIni, "utf8");
-  // A source runtime can build extensions into PHP itself. Preserve user
-  // settings while dropping stale directives that load old shared modules.
-  const builtins = new Set((await fs.readFile(path.join(phpDir, ".shieldpress-php-builtins"), "utf8").catch(() => "")).split(/\s+/).filter(Boolean));
-  if (builtins.size) ini = ini.split("\n").filter(line => {
-    const match = line.match(/^\s*extension\s*=\s*["']?([a-z0-9_]+)(?:\.so)?["']?\s*(?:;.*)?$/i);
-    return !match || !builtins.has(match[1]);
-  }).join("\n");
+  ini = require("./php-ini").cleanLinuxPhpIni(ini, phpDir);
   const extDirFwd = extDir.replace(/\\/g, "/");
   if (/^\s*extension_dir\s*=/m.test(ini)) {
     ini = ini.replace(/^\s*extension_dir\s*=.*/m, `extension_dir="${extDirFwd}"`);
@@ -495,6 +494,13 @@ async function applyPhpIni() {
       }
       changed = true;
       log.ok(`php.ini: enabled ${ext} for PHP ${ver}`);
+    }
+
+    const cleaned = require("./php-ini").cleanWindowsPhpIni(ini, getPhpDir(ver));
+    if (cleaned !== ini) {
+      ini = cleaned;
+      changed = true;
+      log.ok(`php.ini: removed incompatible extension directives for PHP ${ver}`);
     }
 
     // Clean up excessive blank lines

@@ -92,7 +92,14 @@ global.CONST = {
 
 // Linux packages live below /opt and must remain read-only. Keep the bundled
 // PHP files as a source, then run/configure PHP from the writable workspace.
-global.CONST.BUNDLED_PHP_BASE_DIR = path.join(BIN_DIR, "php");
+const stagedPhpDir = process.platform === "win32"
+  ? path.join(BASE_DIR, ".build-runtime", "windows", "bin", "php")
+  : path.join(BASE_DIR, ".build-runtime", "linux", "php");
+const stagedCgiName = process.platform === "win32" ? "php-cgi.exe" : "php-cgi";
+const stagedPhpReady = isDev && ["8.3", "8.4", "8.5"].every(
+  version => fs.existsSync(path.join(stagedPhpDir, version, stagedCgiName)),
+);
+global.CONST.BUNDLED_PHP_BASE_DIR = stagedPhpReady ? stagedPhpDir : path.join(BIN_DIR, "php");
 global.CONST.PHP_BASE_DIR = process.platform === "win32"
   ? global.CONST.BUNDLED_PHP_BASE_DIR
   : path.join(global.CONST.RUNTIME_DIR, "php");

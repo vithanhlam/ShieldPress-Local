@@ -99,12 +99,6 @@ async function createDatabase(dbName) {
 }
 
 async function listDatabases({ namesOnly = false } = {}) {
-  if (namesOnly) {
-    const svc = require("./services");
-    if (!(await svc.isPortOpen(await svc.getMariaDBPort()))) {
-      return { success: true, databases: [], offline: true };
-    }
-  }
   try {
     const out = await mysqlExec("SHOW DATABASES");
     const skip = ["information_schema", "performance_schema", "mysql", "sys"];
@@ -144,6 +138,9 @@ async function listDatabases({ namesOnly = false } = {}) {
       })),
     };
   } catch (e) {
+    if (namesOnly && /ERROR (?:2002|2003)\b/.test(String(e))) {
+      return { success: true, databases: [], offline: true };
+    }
     return { success: false, databases: [], message: String(e) };
   }
 }

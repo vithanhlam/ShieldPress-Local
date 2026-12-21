@@ -13,4 +13,8 @@ rm -rf "${BUILD_ROOT}"
 bash "${PROJECT_DIR}/scripts/prepare-linux-php.sh" "${BUILD_ROOT}/php"
 
 cd "${PROJECT_DIR}"
-npx electron-builder --linux AppImage deb --x64 --config electron-builder.linux.yml
+if [[ "${1:-}" == "--dir" ]]; then
+  npx --no-install electron-builder --linux --dir --x64 --config electron-builder.linux.yml
+else
+  npx --no-install electron-builder --linux AppImage deb --x64 --config electron-builder.linux.yml
+fi

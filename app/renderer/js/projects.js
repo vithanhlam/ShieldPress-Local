@@ -290,7 +290,13 @@ window.Projects = {
   async openFolder(id) {
     ViewControls.touch("projects", id);
     const p = App.projects.find((x) => x.id === id);
-    if (p) api.openFolder(p.path.replace(/[\\/]+$/, "") + "/www");
+    if (!p) return;
+    try {
+      const result = await api.openFolder(p.path.replace(/[\\/]+$/, "") + "/www");
+      if (!result.success) toast("Open folder failed: " + result.message, "error");
+    } catch (error) {
+      toast("Open folder failed: " + error.message, "error");
+    }
   },
 
   async openInEditor(id) {

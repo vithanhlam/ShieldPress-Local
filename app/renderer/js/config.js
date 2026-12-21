@@ -22,7 +22,7 @@ window.Config = {
         desc.textContent = 'View or manually edit C:\\Windows\\System32\\drivers\\etc\\hosts.';
         button.innerHTML = '<i class="fas fa-file-alt"></i> Edit Hosts File';
       } else {
-        title.textContent = info.platform === 'darwin' ? 'macOS Hosts File' : 'Ubuntu Hosts File';
+        title.textContent = info.platform === 'darwin' ? 'macOS Hosts File' : 'Linux Hosts File';
         desc.textContent = 'View or manually edit /etc/hosts. You may need administrator privileges to save changes.';
         button.innerHTML = '<i class="fas fa-file-alt"></i> Open Hosts File';
       }

@@ -489,6 +489,15 @@ async function startPhpCgiUnlocked(version) {
   }
   log.ok(`PHP ${version} binary OK (${binaryProbe.output.split("\n")[0]})`);
 
+  if (platform.isWindows && fs.existsSync(phpIni)) {
+    const original = await fs.readFile(phpIni, "utf8");
+    const cleaned = require("./php-ini").cleanWindowsPhpIni(original, phpDir);
+    if (cleaned !== original) {
+      await fs.writeFile(phpIni, cleaned, "utf8");
+      log.ok(`PHP ${version}: removed incompatible extension directives`);
+    }
+  }
+
   let skipIni = false;
   if (fs.existsSync(phpIni)) {
     const iniProbe = await probePhpCgi(phpCgiExe, phpDir, ["-v", "-c", phpIni]);
@@ -704,7 +713,7 @@ async function runnableMariaDbServer() {
 function runMariaDbClient(port, sql) {
   const client = platform.executable("mysql");
   if (!client) return Promise.resolve({ ok: false, message: "MariaDB client not found" });
-  return spawnResult(client, [...require("./database").connectionArgs(), "-P", String(port), "-e", sql], { timeoutMs: 15000 });
+  return spawnResult(client, [...require("./database").connectionArgs(), "-P", String(port), "--connect-timeout=2", "-e", sql], { timeoutMs: 15000 });
 }
 
 async function initMariaDB(mysqld) {
@@ -772,13 +781,14 @@ async function startMariaDB() {
 async function startMariaDBUnlocked() {
   const { MARIADB_DIR, MYSQL_DATA, LOGS_DIR } = global.CONST;
   const port = await getMariaDBPort();
-  if (await isPortOpen(port)) {
-    if (global.STATE.isDBRunning) return { success: true, message: "Already running" };
-    const connection = await runMariaDbClient(port, "SELECT 1");
-    global.STATE.isDBRunning = connection.ok;
-    return connection.ok
-      ? { success: true, message: `Already on ${port}` }
-      : { success: false, message: connection.message };
+  const existing = await runMariaDbClient(port, "SELECT 1");
+  if (existing.ok) {
+    global.STATE.isDBRunning = true;
+    return { success: true, message: `Already on ${port}` };
+  }
+  if (!/ERROR (?:2002|2003)\b/.test(existing.message)) {
+    global.STATE.isDBRunning = false;
+    return { success: false, message: existing.message };
   }
   global.STATE.isDBRunning = false;
 
@@ -887,15 +897,20 @@ async function startMariaDBUnlocked() {
     }
   });
 
-  const ready = await waitPort(port, 30, () => mariadbProc !== currentMariaDbProc);
-  if (!ready) {
-    if (mariadbProc === currentMariaDbProc) await killProc(currentMariaDbProc);
-    return { success: false, message: startupError || `Timeout. Check ${errLog}` };
+  let connection;
+  for (let attempt = 0; attempt < 30 && mariadbProc === currentMariaDbProc; attempt++) {
+    connection = await runMariaDbClient(port, "SELECT 1");
+    if (connection.ok || !/ERROR (?:2002|2003)\b/.test(connection.message)) break;
+    if (attempt === 0 || (attempt + 1) % 3 === 0) {
+      log.info(`Waiting for MariaDB on :${port}... (${attempt + 1}/30)`);
+    }
+    await delay(1000);
   }
-
-  const connection = await runMariaDbClient(port, "SELECT 1");
-  if (!connection.ok || mariadbProc !== currentMariaDbProc) {
-    return { success: false, message: connection.message || startupError || "MariaDB exited during startup" };
+  if (!connection?.ok || mariadbProc !== currentMariaDbProc) {
+    if (mariadbProc === currentMariaDbProc && /ERROR (?:2002|2003)\b/.test(connection?.message || "")) {
+      await killProc(currentMariaDbProc);
+    }
+    return { success: false, message: startupError || connection?.message || `Timeout. Check ${errLog}` };
   }
   global.STATE.isDBRunning = true;
   log.ok(`MariaDB running on :${port}`);
@@ -1062,7 +1077,7 @@ async function flushRedis() {
   const port = await getRedisPort();
 
   if (!redisCli) {
-    return { success: false, message: "redis-cli.exe not found" };
+    return { success: false, message: platform.isWindows ? "redis-cli.exe not found" : "redis-cli not found" };
   }
 
   return new Promise((resolve) => {
@@ -1075,7 +1090,10 @@ async function flushRedis() {
 
 async function downloadRedis(sendProgress) {
   if (platform.isLinux) {
-    return { success: false, message: "Install Redis with: sudo apt install redis-server" };
+    const message = platform.findCommand("apt")
+      ? "Install Redis with: sudo apt install redis-server"
+      : "Install Redis using your Linux distribution's package manager.";
+    return { success: false, message };
   }
   const { BIN_DIR } = global.CONST;
   const redisDir = path.join(BIN_DIR, "redis");

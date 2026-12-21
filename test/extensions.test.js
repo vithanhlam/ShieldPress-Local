@@ -13,6 +13,9 @@ test("Linux PHP extensions are detected from .so files and php.ini", async (t) =
   await fs.writeFile(path.join(extDir, "mysqli.so"), "");
   await fs.writeFile(path.join(extDir, "curl.so"), "");
   await fs.writeFile(path.join(extDir, "custommod.so"), "");
+  await fs.writeFile(path.join(extDir, "php_imagick.dll"), "");
+  await fs.writeFile(path.join(extDir, "php_windows_only.dll"), "");
+  await fs.writeFile(path.join(extDir, "ioncube_loader_win_8.3.dll"), "");
   await fs.writeFile(path.join(phpDir, "php.ini"), "extension=mysqli\n;extension=curl\nextension=custommod.so\n");
   global.CONST = { getPhpDir: () => phpDir };
 
@@ -33,4 +36,29 @@ test("Linux PHP extensions are detected from .so files and php.ini", async (t) =
   assert.equal(custom.installed, true);
   assert.equal(custom.enabled, true);
   assert.equal(custom.custom, true);
+  assert.equal(result.extensions.some(item => item.id === "windows_only"), false);
+  assert.equal(result.extensions.find(item => item.id === "ioncube").installed, false);
+});
+
+test("PHP runtime import copies native files and reconciles platform configuration", async (t) => {
+  if (process.platform !== "linux") return;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "shieldpress-php-import-"));
+  t.after(() => fs.remove(root));
+  const source = path.join(root, "mixed");
+  const runtime = path.join(root, "runtime");
+  await fs.ensureDir(path.join(source, "ext"));
+  await fs.writeFile(path.join(source, "php-cgi"), "linux");
+  await fs.writeFile(path.join(source, "php-cgi.exe"), "windows");
+  await fs.writeFile(path.join(source, "ext", "mysqli.so"), "linux");
+  await fs.writeFile(path.join(source, "ext", "php_mysqli.dll"), "windows");
+  await fs.writeFile(path.join(source, "php.ini"), "extension=php_mysqli.dll\nmemory_limit=1G\n");
+  global.CONST = { PHP_BASE_DIR: runtime };
+  const { addPhpVersion } = require("../app/src/main/extensions");
+  const result = await addPhpVersion({ version: "8.3", sourcePath: source });
+  const target = path.join(runtime, "8.3");
+  assert.equal(result.success, true);
+  assert.equal(await fs.pathExists(path.join(target, "php-cgi.exe")), false);
+  assert.equal(await fs.pathExists(path.join(target, "ext", "php_mysqli.dll")), false);
+  assert.equal(await fs.pathExists(path.join(target, "ext", "mysqli.so")), true);
+  assert.match(await fs.readFile(path.join(target, "php.ini"), "utf8"), /extension=mysqli\.so/);
 });

@@ -33,7 +33,7 @@ mkdir -p "${OUT_DIR}/ext"
 install -m 0755 sapi/cli/php "${OUT_DIR}/php"
 install -m 0755 sapi/cgi/php-cgi "${OUT_DIR}/php-cgi"
 cp modules/*.so "${OUT_DIR}/ext/"
-install -m 0644 "${PROJECT_DIR}/assets/php84.ini" "${OUT_DIR}/php.ini"
+install -m 0644 "${PROJECT_DIR}/assets/php/linux/php84.ini" "${OUT_DIR}/php.ini"
 # These extensions are compiled into the runtime instead of shared modules.
 sed -i -E '/^extension=(bz2|curl|gettext|gmp|iconv|ldap|pgsql|readline|tidy)$/d' "${OUT_DIR}/php.ini"
 printf '%s\n' bz2 curl gettext gmp iconv ldap pgsql readline tidy > "${OUT_DIR}/.shieldpress-php-builtins"
@@ -52,7 +52,9 @@ for binary in php php-cgi; do
 #!/bin/sh
 DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$DIR/$(basename "$0").bin" -d "extension_dir=$DIR/ext" "$@"
+export PHPRC="$DIR"
+export PHP_INI_SCAN_DIR=""
+exec "$DIR/$(basename "$0").bin" -d "extension_dir=\"$DIR/ext\"" "$@"
 WRAPPER
   chmod 0755 "${OUT_DIR}/${binary}"
 done

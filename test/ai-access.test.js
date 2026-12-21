@@ -28,8 +28,18 @@ test("AI Access discovers standalone databases and reports connection failures",
   assert.equal(failed.resources.filter((r) => r.type === "database").length, 1);
 
   listing.mock.restore();
-  const services = require("../app/src/main/services");
-  t.mock.method(services, "isPortOpen", async () => false);
+  t.mock.method(require("../app/src/main/platform"), "executable", () => "mysql");
+  t.mock.method(require("child_process"), "spawn", () => {
+    const { EventEmitter } = require("events");
+    const proc = new EventEmitter();
+    proc.stdout = new EventEmitter();
+    proc.stderr = new EventEmitter();
+    process.nextTick(() => {
+      proc.stderr.emit("data", Buffer.from("ERROR 2003 (HY000): Can't connect to server"));
+      proc.emit("close", 1);
+    });
+    return proc;
+  });
   await ai.savePolicy({ resources: [{ type: "database", id: "standalone", name: "standalone", scope: "standalone" }] });
   const offline = await ai.getResources();
   assert.equal(offline.databaseOffline, true);

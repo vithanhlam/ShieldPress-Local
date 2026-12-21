@@ -127,6 +127,16 @@ function executable(kind, version, { systemOnly = false } = {}) {
   return findCommand(linuxCommandNames(kind, version));
 }
 
+function isPhpRuntimeFile(entry, platformName = process.platform) {
+  const name = path.basename(entry);
+  if (platformName === "win32") {
+    return !/\.so(?:\.|$)/i.test(name)
+      && !["php", "php-cgi", "php.bin", "php-cgi.bin", ".shieldpress-php-source", ".shieldpress-php-builtins"].includes(name);
+  }
+  return !/\.(?:exe|dll|lib|bat|pdb)$/i.test(name)
+    && name !== ".shieldpress-php-source-windows";
+}
+
 function hostsFile() {
   return isWindows
     ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "drivers", "etc", "hosts")
@@ -339,7 +349,7 @@ function buildExternalTerminalLaunch(cwd, cmd = "") {
 }
 
 module.exports = {
-  isWindows, isLinux, findCommand, executable, hostsFile, commandLabel,
+  isWindows, isLinux, findCommand, executable, hostsFile, commandLabel, isPhpRuntimeFile,
   linuxCommandNames, phpCgiExecutables, buildExternalTerminalLaunch,
   linuxTerminalArgs, windowsTerminalLaunch, linuxKeepaliveCommand,
   linuxNodeBootstrap, envWithDeveloperPath, developerPathDirs,

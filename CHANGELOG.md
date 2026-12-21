@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.5.75
+
+**Platform Runtime**
+- Separates Windows PHP configuration and clean NTS archives from Ubuntu/Linux PHP templates and shared libraries.
+- Keeps Windows executables and redistributables out of Linux packages and Ubuntu shared libraries out of Windows packages.
+- Uses the correct native PHP extension and ionCube files for the current platform.
+- Isolates bundled Linux PHP CLI and CGI configuration from system PHP settings.
+- Uses Linux-specific labels and package-manager guidance for local tools.
+
+**Windows**
+- Removes incompatible PHP extension directives from bundled and existing Windows PHP configurations.
+- Falls back to File Explorer when opening a folder through the shell fails and displays folder-opening errors.
+
+**Database**
+- Uses authenticated queries for MariaDB startup checks and database discovery to avoid unauthenticated TCP probe warnings.
+
 ## v2.5.74
 
 **SFTP / FTP**

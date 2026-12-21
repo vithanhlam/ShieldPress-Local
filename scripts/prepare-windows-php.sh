@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Download official Windows NTS x64 PHP builds into bin/php/<version>/
+# Download official Windows NTS x64 PHP builds into a dedicated Windows runtime tree
 # 8.3 = VS16, 8.4/8.5 = VS17 (matches ionCube VC16 / VC17 loaders)
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="${1:-${PROJECT_DIR}/bin/php}"
+OUT_DIR="${1:-${PROJECT_DIR}/.build-runtime/windows/bin/php}"
 CACHE_DIR="${TMPDIR:-/tmp}/shieldpress-php-win"
 SELECT_SERIES="${2:-all}"
 
@@ -24,18 +24,29 @@ fetch_zip() {
     fi
   fi
   local dest="${OUT_DIR}/${version}"
-  mkdir -p "${dest}"
-  python3 - <<PY
+  local stage
+  stage="$(mktemp -d "${OUT_DIR}/.php-${version}-XXXXXX")"
+  python3 - "${zip_path}" "${stage}" <<'PYZIP'
+import sys
 import zipfile
-from pathlib import Path
-zip_path = Path("${zip_path}")
-dest = Path("${dest}")
-with zipfile.ZipFile(zip_path) as archive:
-    archive.extractall(dest)
-PY
-  if [[ ! -f "${dest}/php.ini" && -f "${dest}/php.ini-production" ]]; then
-    cp "${dest}/php.ini-production" "${dest}/php.ini"
-  fi
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    archive.extractall(sys.argv[2])
+PYZIP
+  node - "${PROJECT_DIR}" "${stage}" <<'JS'
+const fs = require("fs");
+const path = require("path");
+const [project, phpDir] = process.argv.slice(2);
+const { cleanWindowsPhpIni } = require(path.join(project, "app/src/main/php-ini"));
+const template = fs.readFileSync(path.join(project, "assets/php/windows/php.ini"), "utf8");
+fs.writeFileSync(path.join(phpDir, "php.ini"), cleanWindowsPhpIni(template, phpDir));
+for (const executable of ["php.exe", "php-cgi.exe", "php8.dll"]) {
+  if (!fs.existsSync(path.join(phpDir, executable))) {
+    throw new Error(`Incomplete Windows NTS PHP archive: ${executable} missing`);
+  }
+}
+JS
+  rm -rf "${dest}"
+  mv "${stage}" "${dest}"
 }
 
 if [[ "${SELECT_SERIES}" == "all" || "${SELECT_SERIES}" == "8.3" ]]; then fetch_zip "8.3" "php-8.3.33-nts-Win32-vs16-x64.zip"; fi

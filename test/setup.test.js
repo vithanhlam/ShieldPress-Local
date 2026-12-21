@@ -103,6 +103,10 @@ test("Linux PHP runtime is copied to the writable workspace and preserves php.in
   const runtime = path.join(root, "runtime", "php");
   await fs.ensureDir(bundled);
   await fs.writeFile(path.join(bundled, "php-cgi"), "binary-v1");
+  await fs.writeFile(path.join(bundled, "php-cgi.exe"), "windows-binary");
+  await fs.ensureDir(path.join(bundled, "ext"));
+  await fs.writeFile(path.join(bundled, "ext", "php_mysqli.dll"), "windows-module");
+  await fs.writeFile(path.join(bundled, "ext", "mysqli.so"), "linux-module");
   await fs.writeFile(path.join(bundled, "php.ini"), "memory_limit = 1G\n");
 
   global.CONST = {
@@ -113,6 +117,9 @@ test("Linux PHP runtime is copied to the writable workspace and preserves php.in
   const { ensureLinuxPhpRuntime } = require("../app/src/main/setup");
   await ensureLinuxPhpRuntime();
   assert.equal(await fs.readFile(path.join(runtime, "8.4", "php-cgi"), "utf8"), "binary-v1");
+  assert.equal(await fs.pathExists(path.join(runtime, "8.4", "php-cgi.exe")), false);
+  assert.equal(await fs.pathExists(path.join(runtime, "8.4", "ext", "php_mysqli.dll")), false);
+  assert.equal(await fs.pathExists(path.join(runtime, "8.4", "ext", "mysqli.so")), true);
 
   await fs.writeFile(path.join(runtime, "8.4", "php.ini"), "memory_limit = 2G\n");
   await fs.writeFile(path.join(bundled, "php-cgi"), "binary-v2");
@@ -120,5 +127,5 @@ test("Linux PHP runtime is copied to the writable workspace and preserves php.in
   await ensureLinuxPhpRuntime();
 
   assert.equal(await fs.readFile(path.join(runtime, "8.4", "php-cgi"), "utf8"), "binary-v2");
-  assert.equal(await fs.readFile(path.join(runtime, "8.4", "php.ini"), "utf8"), "memory_limit = 2G\n");
+  assert.match(await fs.readFile(path.join(runtime, "8.4", "php.ini"), "utf8"), /memory_limit = 2G/);
 });

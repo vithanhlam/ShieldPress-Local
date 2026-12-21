@@ -485,8 +485,28 @@ function register(ipcMain, shell, dialog) {
   ipcMain.handle("get-bin-dir", () => global.CONST.BIN_DIR);
 
   ipcMain.handle("open-folder", async (e, p) => {
-    const message = await shell.openPath(path.normalize(p));
-    return { success: !message, message };
+    try {
+      const target = path.normalize(p);
+      const stat = await fs.stat(target);
+      const message = await shell.openPath(target).catch(error => error.message);
+      if (!message) return { success: true };
+      if (platform.isWindows && stat.isDirectory()) {
+        // Elevated Electron processes can fail to open folders through the shell.
+        await new Promise((resolve, reject) => {
+          const explorer = require("child_process").spawn("explorer.exe", [target], {
+            windowsHide: true, detached: true, stdio: "ignore",
+          });
+          explorer.once("error", reject);
+          explorer.once("spawn", () => { explorer.unref(); resolve(); });
+        });
+        return { success: true };
+      }
+      log.warn(`Open folder failed: ${target}: ${message}`);
+      return { success: false, message };
+    } catch (error) {
+      log.warn(`Open folder failed: ${error.message}`);
+      return { success: false, message: error.message };
+    }
   });
   ipcMain.handle("reveal-path", (_e, p) => {
     shell.showItemInFolder(p);
