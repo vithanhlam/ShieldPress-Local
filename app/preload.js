@@ -103,6 +103,8 @@ contextBridge.exposeInMainWorld("api", {
   openPhpMyAdmin: () => ipcRenderer.invoke("open-phpmyadmin"),
   openFileDialog: (opts) => ipcRenderer.invoke("open-file-dialog", opts),
 
+  platform: process.platform,
+
   // Absolute path for File objects from drag-drop / <input type=file>
   getPathForFile: (file) => {
     try {

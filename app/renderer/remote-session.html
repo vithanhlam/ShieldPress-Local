@@ -61,6 +61,7 @@
           <button class="btn btn-ghost btn-sm" onclick="SFTP.refreshBrowser()" title="Refresh"><i class="fas fa-sync"></i></button>
         </div>
         <div id="sftp-file-list" data-remote-browser="true"></div>
+        <div class="sftp-drop-hint" style="font-size:12px;color:var(--text3)"><i class="fas fa-cloud-upload-alt"></i> Drop files or folders here to upload.</div>
         <div class="sftp-browser-actions" style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-ghost btn-sm" onclick="SFTP.uploadFromDialog()"><i class="fas fa-upload"></i> Upload File</button>
           <button class="btn btn-ghost btn-sm" onclick="SFTP.uploadFolderDialog()"><i class="fas fa-folder-open"></i> Upload Folder</button>
@@ -112,6 +113,11 @@
               <button class="btn btn-danger btn-xs" onclick="SFTP.deleteSelected('terminal')" title="Delete selected"><i class="fas fa-trash"></i></button>
             </div>
             <div id="sftp-term-files" data-terminal-remote-browser="true" style="flex:1;min-height:0;overflow:auto"></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;padding:7px">
+              <button class="btn btn-ghost btn-xs" onclick="SFTP.termUploadFiles()"><i class="fas fa-upload"></i> Upload File</button>
+              <button class="btn btn-ghost btn-xs" onclick="SFTP.termUploadFolder()"><i class="fas fa-folder-open"></i> Upload Folder</button>
+            </div>
+            <div class="sftp-drop-hint" style="font-size:11px;color:var(--text3);padding:0 7px 7px">Drop files or folders here to upload.</div>
             <div id="sftp-term-xfer" class="sftp-xfer" style="display:none;margin:8px">
               <div class="sftp-xfer-head">
                 <span id="sftp-term-xfer-label">Preparing...</span>

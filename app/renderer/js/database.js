@@ -55,12 +55,23 @@ window.Database = {
     <span style="min-width:72px;text-align:right">${fmtBytes(db.size)}</span>
   </div>
   <div class="db-actions">
+    <button class="btn btn-sm btn-ghost" title="Copy database name" aria-label="Copy database name" onclick="Database.copyName(this)"><i class="fas fa-copy"></i></button>
     <button class="btn btn-sm btn-ghost" data-db-export="${db.name}" onclick="Database.export('${db.name}')"><i class="fas fa-download"></i> Export</button>
     <button class="btn btn-sm btn-danger-ghost" onclick="Database.confirmDrop('${db.name}')"><i class="fas fa-trash"></i></button>
   </div>
 </div>`,
       )
       .join("");
+  },
+
+  async copyName(button) {
+    const name = button.closest(".db-row").querySelector(".db-name").textContent;
+    try {
+      await navigator.clipboard.writeText(name);
+      toast("Database name copied", "success");
+    } catch {
+      toast("Could not access the clipboard", "error");
+    }
   },
 
   async create() {

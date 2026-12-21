@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.5.74
+
+**SFTP / FTP**
+- Opens upload and download dialogs in the active remote window, including on Windows.
+- Adds an Open folder action after downloads and reports local download errors.
+- Accepts file URI drops from Linux file managers and makes upload buttons available in remote terminal windows.
+- Shows folder scan progress during uploads and downloads, avoids recursive directory-link loops, and preserves nested empty upload directories.
+- Prevents FTP connection checks from interrupting file transfers.
+- Fixes Windows external editor temporary paths and reports editor launch and auto-upload failures in the active remote window.
+- Tracks external editor saves even when the editor replaces the local file.
+- Explains the Windows drag-and-drop restriction for elevated applications.
+
+**Database**
+- Adds a copy button for database names.
+
 ## v2.5.73
 
 **AI Access**

@@ -515,8 +515,9 @@ async function pingConnectionOnce(id) {
     } else if (ac.type === "ssh") {
       return (await sshExecText(ac, "true", 5000)).success;
     } else if (ac.type === "ftp") {
-      await ac.client.pwd();
-      return true;
+      // basic-ftp allows only one command at a time. Its socket state
+      // detects closed connections without interrupting an active transfer.
+      return !ac.client.closed;
     }
   } catch { return false; }
   return false;
@@ -1006,6 +1007,16 @@ async function resolveLinkTargets(sftp, remotePath, items) {
   return items;
 }
 
+const ftpQueues = new WeakMap();
+function withFtpClient(ac, action) {
+  const previous = ftpQueues.get(ac.client) || Promise.resolve();
+  const next = previous.catch(() => {}).then(action);
+  ftpQueues.set(ac.client, next);
+  return next.finally(() => {
+    if (ftpQueues.get(ac.client) === next) ftpQueues.delete(ac.client);
+  });
+}
+
 async function listRemote(id, remotePath) {
   const ok = await ensureConnected(id);
   if (!ok.success) return { success: false, message: ok.message || "Not connected" };
@@ -1031,26 +1042,28 @@ async function listRemote(id, remotePath) {
       return { success: true, items: sortRemoteItems(items), path: remotePath };
     }
     if (ac.type === "ftp") {
-      await ac.client.cd(remotePath);
-      let list;
-      try {
-        list = await ac.client.list("-a");
-      } catch {
-        list = await ac.client.list();
-      }
-      const items = (list || [])
-        .filter((item) => item.name !== "." && item.name !== "..")
-        .map(mapFtpListItem);
-      for (const item of items) {
-        if (!item.isLink) continue;
+      return await withFtpClient(ac, async () => {
+        await ac.client.cd(remotePath);
+        let list;
         try {
-          await ac.client.list(joinRemotePath(remotePath, item.name));
-          item.isDirectory = true;
-          item.type = "directory";
-          item.kind = fileKindLabel(item.name, true, true);
-        } catch {}
-      }
-      return { success: true, items: sortRemoteItems(items), path: remotePath };
+          list = await ac.client.list("-a");
+        } catch {
+          list = await ac.client.list();
+        }
+        const items = (list || [])
+          .filter((item) => item.name !== "." && item.name !== "..")
+          .map(mapFtpListItem);
+        for (const item of items) {
+          if (!item.isLink) continue;
+          try {
+            await ac.client.list(joinRemotePath(remotePath, item.name));
+            item.isDirectory = true;
+            item.type = "directory";
+            item.kind = fileKindLabel(item.name, true, true);
+          } catch {}
+        }
+        return { success: true, items: sortRemoteItems(items), path: remotePath };
+      });
     }
   } catch (err) {
     return { success: false, message: err.message };
@@ -1058,7 +1071,12 @@ async function listRemote(id, remotePath) {
 }
 
 function joinLocalDownloadPath(localRoot, relativePath) {
-  const parts = String(relativePath || "").split(/[\\/]+/).filter(Boolean);
+  const parts = String(relativePath || "").split("/").filter(Boolean);
+  for (const part of parts) {
+    if (part === "." || part === ".." || (platform.isWindows && (
+      /[<>:"\\|?*]/.test(part) || /[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)
+    ))) throw new Error(`Cannot download invalid local filename: ${part}`);
+  }
   return parts.length ? path.join(localRoot, ...parts) : localRoot;
 }
 
@@ -1066,30 +1084,42 @@ function isRemoteDirectory(item) {
   return !!(item && (item.isDirectory || item.type === "directory"));
 }
 
-async function collectRemoteFiles(id, remotePath) {
+async function collectRemoteFiles(id, remotePath, job, onScan) {
   const files = [];
   const dirs = [];
-  async function walk(dir, relativePath) {
+  let skippedLinks = 0;
+  async function walk(dir, relativePath, ancestors = new Set()) {
+    if (job?.cancelled) return;
+    const canonical = path.posix.normalize(dir);
+    if (ancestors.has(canonical)) { skippedLinks++; return; }
+    const nextAncestors = new Set([...ancestors, canonical]);
+    onScan?.(dir, files.length);
     const listed = await listRemote(id, dir);
     if (!listed.success) throw new Error(listed.message || "Could not list remote directory");
     dirs.push({ remotePath: dir, relativePath });
     for (const item of listed.items || []) {
+      if (job?.cancelled) break;
       const childRemote = joinRemotePath(dir, item.name);
       const childRel = relativePath ? `${relativePath}/${item.name}` : item.name;
-      if (isRemoteDirectory(item)) await walk(childRemote, childRel);
-      else files.push({ remotePath: childRemote, relativePath: childRel, size: item.size || 0, name: childRel });
+      if (isRemoteDirectory(item)) {
+        // Directory links can point back to an ancestor. FTP does not expose
+        // a reliable canonical target, so skip nested directory links there.
+        if (item.isLink && !item.targetPath) { skippedLinks++; continue; }
+        await walk(item.targetPath || childRemote, childRel, nextAncestors);
+      } else {
+        files.push({ remotePath: childRemote, relativePath: childRel, size: item.size || 0, name: childRel });
+      }
     }
   }
   await walk(remotePath, "");
-  return { files, dirs };
+  return { files, dirs, skippedLinks };
 }
 
 async function downloadFile(id, remotePath, localPath, progressCb, opts = {}) {
   const ac = activeConnections[id];
   if (!ac) return { success: false, message: "Not connected" };
 
-  await fs.ensureDir(path.dirname(localPath));
-  const name = path.basename(remotePath);
+  const name = path.posix.basename(remotePath);
   progressCb && progressCb(`Downloading ${name}...`);
   let lastStep = 0;
   const emitBytes = (transferred, total) => {
@@ -1101,8 +1131,9 @@ async function downloadFile(id, remotePath, localPath, progressCb, opts = {}) {
   };
 
   try {
+    await fs.ensureDir(path.dirname(localPath));
     if (ac.type === "sftp") {
-      return new Promise((resolve) => {
+      return await new Promise((resolve) => {
         ac.sftp.fastGet(remotePath, localPath, {
           step: (transferred, _chunk, total) => emitBytes(transferred, total),
         }, (err) => {
@@ -1113,15 +1144,18 @@ async function downloadFile(id, remotePath, localPath, progressCb, opts = {}) {
       });
     }
     if (ac.type === "ftp") {
-      try {
-        ac.client.trackProgress((info) => emitBytes(info.bytes || info.bytesOverall || 0, opts.size || 0));
-        await ac.client.downloadTo(localPath, remotePath);
-      } finally {
-        try { ac.client.trackProgress(); } catch {}
-      }
-      progressCb && progressCb(`Downloaded: ${name}`);
-      return { success: true };
+      return await withFtpClient(ac, async () => {
+        try {
+          ac.client.trackProgress((info) => emitBytes(info.bytes || info.bytesOverall || 0, opts.size || 0));
+          await ac.client.downloadTo(localPath, remotePath);
+        } finally {
+          try { ac.client.trackProgress(); } catch {}
+        }
+        progressCb && progressCb(`Downloaded: ${name}`);
+        return { success: true };
+      });
     }
+    return { success: false, message: "File transfer is unavailable on this connection" };
   } catch (err) {
     return { success: false, message: err.message };
   }
@@ -1161,24 +1195,26 @@ async function ensureRemoteDir(id, remotePath, cache) {
   }
 }
 
-async function collectLocalFiles(localPath) {
+async function collectLocalFiles(localPath, directories = [], job, onScan) {
   const items = [];
-  async function walk(abs, rel) {
-    let stat;
-    try { stat = await fs.stat(abs); } catch { return; }
+  async function walk(abs, rel, ancestors = new Set()) {
+    if (job?.cancelled) return;
+    const stat = await fs.stat(abs);
     if (stat.isDirectory()) {
+      const canonical = await fs.realpath(abs);
+      if (ancestors.has(canonical)) return;
+      const nextAncestors = new Set([...ancestors, canonical]);
+      if (rel) directories.push(rel);
+      onScan?.(abs, items.length);
       const names = await fs.readdir(abs);
       for (const name of names) {
-        if (name === "." || name === "..") continue;
-        await walk(path.join(abs, name), rel ? `${rel}/${name}` : name);
+        await walk(path.join(abs, name), rel ? `${rel}/${name}` : name, nextAncestors);
       }
       return;
     }
     if (stat.isFile()) items.push({ localPath: abs, relativePath: rel || path.basename(abs), size: stat.size });
   }
-  const stat = await fs.stat(localPath);
-  if (stat.isFile()) return [{ localPath, relativePath: path.basename(localPath), size: stat.size }];
-  if (stat.isDirectory()) await walk(localPath, "");
+  await walk(localPath, "");
   return items;
 }
 
@@ -1205,13 +1241,15 @@ async function putLocalFile(id, localPath, remotePath, opts = {}) {
       });
     }
     if (ac.type === "ftp") {
-      try {
-        ac.client.trackProgress((info) => emitBytes(info.bytes || 0, opts.size || 0));
-        await ac.client.uploadFrom(localPath, remotePath);
-      } finally {
-        try { ac.client.trackProgress(); } catch {}
-      }
-      return { success: true, uploaded: 1 };
+      return await withFtpClient(ac, async () => {
+        try {
+          ac.client.trackProgress((info) => emitBytes(info.bytes || 0, opts.size || 0));
+          await ac.client.uploadFrom(localPath, remotePath);
+        } finally {
+          try { ac.client.trackProgress(); } catch {}
+        }
+        return { success: true, uploaded: 1 };
+      });
     }
   } catch (err) {
     return { success: false, message: err.message };
@@ -1223,14 +1261,15 @@ function emitUploadProgress(progressCb, payload) {
   if (!progressCb) return;
   progressCb(payload);
   if (payload && payload.type && payload.name) {
-    if (payload.type === "file-start") progressCb(`Uploading ${payload.name}...`);
-    if (payload.type === "file-done" && payload.success) progressCb(`Uploaded: ${payload.name}`);
+    const downloading = payload.direction === "download";
+    if (payload.type === "file-start") progressCb(`${downloading ? "Downloading" : "Uploading"} ${payload.name}...`);
+    if (payload.type === "file-done" && payload.success) progressCb(`${downloading ? "Downloaded" : "Uploaded"}: ${payload.name}`);
     if (payload.type === "file-done" && !payload.success) progressCb(`Failed: ${payload.name} — ${payload.message || ""}`);
   }
 }
 
 function isDisconnectError(message) {
-  return /not connected|epipe|econnreset|enotconn|etimedout|timed out|connection (lost|closed|reset)|socket|ssh connection closed|no response/i.test(String(message || ""));
+  return /not connected|epipe|econnreset|enotconn|etimedout|timed out|connection (lost|closed|reset)|client is closed|socket|ssh connection closed|no response/i.test(String(message || ""));
 }
 
 // Cancellation is tracked per in-flight job instead of one shared module-level
@@ -1320,7 +1359,10 @@ async function uploadBatch(id, items, progressCb, opts = {}) {
     const connected = await ensureConnected(id);
     if (!connected.success) return connected;
     const files = [];
+    const dirCache = new Set();
+    let lastScan = 0;
     for (const item of items || []) {
+      if (job.cancelled) break;
       if (!item?.localPath || !fs.existsSync(item.localPath)) {
         emitUploadProgress(progressCb, {
           type: "file-done",
@@ -1337,9 +1379,21 @@ async function uploadBatch(id, items, progressCb, opts = {}) {
       }
       const stat = await fs.stat(item.localPath);
       if (stat.isDirectory()) {
-        const nested = await collectLocalFiles(item.localPath);
-        const dirOk = await ensureRemoteDir(id, item.remotePath);
+        const directories = [];
+        const nested = await collectLocalFiles(item.localPath, directories, job, (directory, count) => {
+          if (Date.now() - lastScan >= 150) {
+            lastScan = Date.now();
+            progressCb?.({ type: "scan", direction: "upload", name: directory, total: files.length + count });
+          }
+        });
+        if (job.cancelled) break;
+        const dirOk = await ensureRemoteDir(id, item.remotePath, dirCache);
         if (!dirOk.success) return dirOk;
+        for (const directory of directories) {
+          if (job.cancelled) break;
+          const result = await ensureRemoteDir(id, joinRemotePath(item.remotePath, directory), dirCache);
+          if (!result.success) return result;
+        }
         for (const file of nested) {
           files.push({
             localPath: file.localPath,
@@ -1364,9 +1418,6 @@ async function uploadBatch(id, items, progressCb, opts = {}) {
     let uploaded = 0;
     let failed = 0;
     let disconnect = false;
-    // Directories already confirmed/created in this batch are cached so N
-    // files sharing a parent don't each pay for a stat + mkdir round-trip.
-    const dirCache = new Set();
 
     const transferOne = async (file, index) => {
       emitUploadProgress(progressCb, {
@@ -1478,8 +1529,11 @@ async function downloadBatch(id, items, progressCb, opts = {}) {
     const connected = await ensureConnected(id);
     if (!connected.success) return connected;
     const files = [];
+    let lastScan = 0;
+    let skippedLinks = 0;
     try {
       for (const item of items || []) {
+        if (job.cancelled) break;
         if (!item?.remotePath || !item?.localPath) {
           emitUploadProgress(progressCb, {
             type: "file-done",
@@ -1495,8 +1549,16 @@ async function downloadBatch(id, items, progressCb, opts = {}) {
           });
           continue;
         }
+        joinLocalDownloadPath(path.dirname(item.localPath), item.name || path.posix.basename(item.remotePath));
         if (item.isDirectory) {
-          const collected = await collectRemoteFiles(id, item.remotePath);
+          const collected = await collectRemoteFiles(id, item.remotePath, job, (directory, count) => {
+            if (Date.now() - lastScan >= 150) {
+              lastScan = Date.now();
+              progressCb?.({ type: "scan", direction: "download", name: directory, total: files.length + count });
+            }
+          });
+          if (job.cancelled) break;
+          skippedLinks += collected.skippedLinks;
           for (const dir of collected.dirs) {
             await fs.ensureDir(joinLocalDownloadPath(item.localPath, dir.relativePath));
           }
@@ -1540,7 +1602,6 @@ async function downloadBatch(id, items, progressCb, opts = {}) {
         retry,
         direction: "download",
       });
-      await fs.ensureDir(path.dirname(file.localPath));
       const onStep = (transferred, total) => emitUploadProgress(progressCb, {
         type: "file-progress",
         index,
@@ -1600,6 +1661,7 @@ async function downloadBatch(id, items, progressCb, opts = {}) {
       success: failed === 0 && !stopped,
       downloaded,
       failed,
+      skippedLinks,
       total: files.length,
       cancelled: stopped,
       disconnect,
@@ -2430,9 +2492,10 @@ async function readRemoteFile(id, remotePath) {
         stream.on("error", (err) => finish({ success: false, message: err.message }));
       });
     } else if (ac.type === "ftp") {
-      const tempFile = path.join(require("os").tmpdir(), "shieldpress_ftp_edit_" + Date.now());
+      const tempFile = path.join(require("os").tmpdir(), "shieldpress_ftp_edit_" + crypto.randomUUID());
       try {
-        await ac.client.downloadTo(tempFile, remotePath);
+        const result = await downloadFile(id, remotePath, tempFile);
+        if (!result.success) return result;
         const stat = await fs.stat(tempFile);
         if (stat.size > MAX_EDIT_BYTES) {
           return { success: false, message: "File is larger than 10 MB and cannot be loaded in the editor. Download it or open it externally instead." };
@@ -2601,11 +2664,14 @@ async function writeRemoteFile(id, remotePath, content, options = {}) {
         stream.end(content, "utf8");
       });
     } else if (ac.type === "ftp") {
-      const tempFile = path.join(require("os").tmpdir(), "shieldpress_ftp_edit_" + Date.now());
-      await fs.writeFile(tempFile, content, "utf8");
-      await ac.client.uploadFrom(tempFile, remotePath);
-      await fs.remove(tempFile);
-      return { success: true, backupPath };
+      const tempFile = path.join(require("os").tmpdir(), "shieldpress_ftp_edit_" + crypto.randomUUID());
+      try {
+        await fs.writeFile(tempFile, content, "utf8");
+        const result = await putLocalFile(id, tempFile, remotePath);
+        return result.success ? { success: true, backupPath } : result;
+      } finally {
+        await fs.remove(tempFile).catch(() => {});
+      }
     }
   } catch (err) {
     return { success: false, message: err.message };
@@ -2657,9 +2723,11 @@ async function createRemoteDirOnConnection(ac, remotePath) {
       ac.sftp.mkdir(remotePath, { mode: 0o755 }, (error) => error ? reject(error) : resolve());
     });
   } else {
-    const previousDir = await ac.client.pwd();
-    try { await ac.client.ensureDir(remotePath); }
-    finally { await ac.client.cd(previousDir).catch(() => {}); }
+    await withFtpClient(ac, async () => {
+      const previousDir = await ac.client.pwd();
+      try { await ac.client.ensureDir(remotePath); }
+      finally { await ac.client.cd(previousDir).catch(() => {}); }
+    });
   }
 }
 
@@ -2792,101 +2860,111 @@ function closeFileWatchersForKey(id) {
   }
 }
 
-async function openInExternalEditor(id, remotePath, progressCb, editorPath) {
-  const ac = activeConnections[id];
-  if (!ac) return { success: false, message: "Not connected" };
+function externalEditPath(id, remotePath) {
+  // Session IDs contain colons, which are invalid in Windows directories.
+  const key = crypto.createHash("sha256").update(JSON.stringify([id, remotePath])).digest("hex");
+  return joinLocalDownloadPath(path.join(require("os").tmpdir(), "shieldpress_remote_edit", key), path.posix.basename(remotePath));
+}
 
-  const fileName = path.basename(remotePath);
-  const tempDir = path.join(require("os").tmpdir(), "shieldpress_remote_edit");
-  await fs.ensureDir(tempDir);
-
-  const connDir = path.join(tempDir, id);
-  await fs.ensureDir(connDir);
-
-  const remoteDir = path.dirname(remotePath).replace(/^\//, "").replace(/\//g, "_");
-  const subDir = path.join(connDir, remoteDir || "root");
-  await fs.ensureDir(subDir);
-  const localFile = path.join(subDir, fileName);
-
-  progressCb && progressCb(`Downloading ${fileName} to temp...`);
-  const dlResult = await downloadFile(id, remotePath, localFile, progressCb);
-  if (!dlResult.success) return dlResult;
-
-  if (editorPath && !fs.existsSync(editorPath)) {
-    return { success: false, message: "The selected application does not exist" };
+async function launchEditor(editor, localFile) {
+  if (editor.systemDefault) {
+    const message = await require("electron").shell.openPath(localFile);
+    if (message) throw new Error(message);
+    return;
   }
-  const editor = detectEditor(editorPath);
-  progressCb && progressCb(`Opening ${fileName} in ${editor.name}...`);
-
-  return new Promise((resolve) => {
-    const { spawn } = require("child_process");
-    const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(editor.cmd);
+  await new Promise((resolve, reject) => {
     const child = spawn(editor.cmd, [...editor.args, localFile], {
-      windowsHide: true,
+      windowsHide: false,
       detached: true,
       stdio: "ignore",
-      shell: isBatch,
     });
-    child.on("error", (error) => log.warn(`Editor launch: ${error.message}`));
-    child.unref();
-
-    // Set up file watcher regardless — editor is opening
-    const watchKey = id + ":" + remotePath;
-    if (fileWatchers[watchKey]) fileWatchers[watchKey].close();
-
-    let lastMtime = Date.now();
-    let uploading = false;
-
-    // Small delay to get initial mtime after download
-    setTimeout(async () => {
-      try { lastMtime = (await fs.stat(localFile)).mtimeMs; } catch {}
-    }, 500);
-
-    const watcher = fs.watch(localFile, async () => {
-      if (uploading) return;
-      try {
-        const stat = await fs.stat(localFile);
-        if (stat.mtimeMs <= lastMtime) return;
-        lastMtime = stat.mtimeMs;
-
-        uploading = true;
-        log.info(`[ExternalEdit] ${fileName} changed, uploading...`);
-
-        const upResult = await putLocalFile(id, localFile, remotePath);
-        if (upResult.success) {
-          log.ok(`[ExternalEdit] ${fileName} uploaded`);
-          global.STATE.mainWindow?.webContents?.send("sftp-external-save", {
-            file: fileName, remotePath, connId: id,
-          });
-        } else {
-          log.err(`[ExternalEdit] Upload failed: ${upResult.message}`);
-        }
-        uploading = false;
-      } catch { uploading = false; }
-    });
-
-    fileWatchers[watchKey] = watcher;
-
-    // Auto-cleanup after 2 hours
-    setTimeout(() => {
-      if (fileWatchers[watchKey]) {
-        fileWatchers[watchKey].close();
-        delete fileWatchers[watchKey];
-      }
-    }, 2 * 60 * 60 * 1000);
-
-    resolve({
-      success: true,
-      localFile,
-      editor: editor.name,
-      message: `Opened in ${editor.name}. Changes will auto-upload.`,
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
     });
   });
 }
 
+async function openInExternalEditor(id, remotePath, progressCb, editorPath) {
+  const connected = await ensureConnected(id);
+  if (!connected.success) return connected;
+  const fileName = path.posix.basename(remotePath);
+  const watchKey = id + ":" + remotePath;
+  try {
+    const localFile = externalEditPath(id, remotePath);
+    if (editorPath && !fs.existsSync(editorPath)) {
+      return { success: false, message: "The selected application does not exist" };
+    }
+    const editor = detectEditor(editorPath);
+    // Reopening an already watched file must preserve any unsaved local changes.
+    if (fileWatchers[watchKey]) {
+      await launchEditor(editor, localFile);
+      return { success: true, localFile, editor: editor.name, message: `Opened in ${editor.name}. Changes will auto-upload.` };
+    }
+
+    const dlResult = await downloadFile(id, remotePath, localFile, progressCb);
+    if (!dlResult.success) return dlResult;
+    let lastStat = await fs.stat(localFile);
+    let uploading = false;
+    let closed = false;
+    const notify = (success, message) => {
+      const data = { file: fileName, remotePath, connId: id, success, message };
+      if (!sessionManager.send(id, "sftp-external-save", data)) {
+        try { global.STATE.mainWindow?.webContents?.send("sftp-external-save", data); } catch {}
+      }
+    };
+    const save = async () => {
+      if (closed || uploading) return;
+      uploading = true;
+      try {
+        const stat = await fs.stat(localFile);
+        if (stat.mtimeMs === lastStat.mtimeMs && stat.ctimeMs === lastStat.ctimeMs && stat.size === lastStat.size) return;
+        const result = await putLocalFile(id, localFile, remotePath);
+        if (result.success) {
+          lastStat = stat;
+          notify(true);
+        } else {
+          // Report the failure and retry only when the file is changed again.
+          lastStat = stat;
+          notify(false, result.message);
+        }
+      } catch (error) {
+        if (error.code !== "ENOENT") notify(false, error.message);
+      } finally {
+        uploading = false;
+      }
+    };
+    // Watch the path rather than the inode: editors often replace files on save.
+    const interval = setInterval(save, 1200);
+    interval.unref();
+    const timeout = setTimeout(() => {
+      if (fileWatchers[watchKey] === watcher) {
+        watcher.close();
+        delete fileWatchers[watchKey];
+      }
+    }, 2 * 60 * 60 * 1000);
+    timeout.unref();
+    const watcher = { close() { closed = true; clearInterval(interval); clearTimeout(timeout); } };
+    fileWatchers[watchKey] = watcher;
+    try {
+      await launchEditor(editor, localFile);
+    } catch (error) {
+      watcher.close();
+      delete fileWatchers[watchKey];
+      throw error;
+    }
+    return {
+      success: true, localFile, editor: editor.name,
+      message: `Opened in ${editor.name}. Changes will auto-upload.`,
+    };
+  } catch (error) {
+    return { success: false, message: error.message };
+  }
+}
+
 function detectEditor(customPath) {
   if (customPath) {
-    if (!fs.existsSync(customPath)) return { name: path.basename(customPath), cmd: customPath, args: [] };
     return { name: path.basename(customPath, path.extname(customPath)), cmd: customPath, args: [] };
   }
   if (platform.isLinux) {
@@ -2894,7 +2972,7 @@ function detectEditor(customPath) {
       const found = platform.findCommand(command);
       if (found) return { name, cmd: found, args: [] };
     }
-    return { name: "System editor", cmd: platform.findCommand("xdg-open") || "xdg-open", args: [] };
+    return { name: "System editor", systemDefault: true };
   }
   // Check VS Code — use full path, "code" is a batch script that may fail with spawn
   const codePaths = [
@@ -2905,11 +2983,8 @@ function detectEditor(customPath) {
   for (const p of codePaths) {
     if (fs.existsSync(p)) return { name: "VS Code", cmd: p, args: [] };
   }
-  // Also check if "code" command is available (via PATH — use shell exec so batch scripts work)
-  try {
-    require("child_process").execSync("where code.cmd", { stdio: "ignore" });
-    return { name: "VS Code", cmd: "code.cmd", args: [] };
-  } catch {}
+  const codeCommand = platform.findCommand("Code.exe");
+  if (codeCommand) return { name: "VS Code", cmd: codeCommand, args: [] };
 
   // Notepad++
   const nppPaths = [
@@ -2998,17 +3073,19 @@ async function checkRemoteExists(id, remotePath) {
         });
       });
     } else if (ac.type === "ftp") {
-      try {
-        const size = await ac.client.size(remotePath);
-        return { success: true, exists: true, isDirectory: false, size };
-      } catch {
+      return await withFtpClient(ac, async () => {
         try {
-          await ac.client.list(remotePath);
-          return { success: true, exists: true, isDirectory: true, size: 0 };
+          const size = await ac.client.size(remotePath);
+          return { success: true, exists: true, isDirectory: false, size };
         } catch {
-          return { success: true, exists: false };
+          try {
+            await ac.client.list(remotePath);
+            return { success: true, exists: true, isDirectory: true, size: 0 };
+          } catch {
+            return { success: true, exists: false };
+          }
         }
-      }
+      });
     }
   } catch {
     return { success: true, exists: false };
@@ -3288,6 +3365,8 @@ module.exports = {
     createRemoteFileOnConnection,
     joinRemotePath,
     joinLocalDownloadPath,
+    externalEditPath,
+    withFtpClient,
     collectLocalFiles,
     mapSftpListItem,
     mapFtpListItem,

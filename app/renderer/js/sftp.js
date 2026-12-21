@@ -311,7 +311,7 @@ window.SFTP = {
       });
       api.onSftpUploadProgress((msg) => this._onUploadProgress(msg));
       api.onSftpExternalSave((data) => {
-        toast(`${data.file} saved to server!`, "success");
+        this._onExternalSave(data);
       });
       api.onSftpShellData(({ id, data }) => {
         if (id === this._activeShellId && this._xterm) {
@@ -827,7 +827,7 @@ window.SFTP = {
     const paths = [];
     const seen = new Set();
     const add = (value) => {
-      const path = String(value || "").trim();
+      const path = String(value || "");
       if (!path || seen.has(path)) return;
       seen.add(path);
       paths.push(path);
@@ -845,12 +845,26 @@ window.SFTP = {
       }
     }
 
-    if (!paths.length && dt.files && dt.files.length) {
+    if (dt.files && dt.files.length) {
       for (let i = 0; i < dt.files.length; i++) {
         add(this._getLocalPathFromFile(dt.files[i]));
       }
     }
 
+    // Ubuntu file managers may provide file URIs instead of File objects.
+    if (!paths.length) {
+      for (const line of (dt.getData?.("text/uri-list") || "").split(/\r?\n/)) {
+        if (!line || line.startsWith("#")) continue;
+        try {
+          const url = new URL(line);
+          if (url.protocol !== "file:") continue;
+          const decoded = decodeURIComponent(url.pathname);
+          if (api.platform === "win32" && /^\/[A-Za-z]:\//.test(decoded)) add(decoded.slice(1).replace(/\//g, "\\"));
+          else if (url.hostname && url.hostname !== "localhost") add("//" + url.hostname + decoded);
+          else add(decoded);
+        } catch {}
+      }
+    }
     return paths;
   },
 
@@ -872,7 +886,10 @@ window.SFTP = {
       });
     }
 
-    const isFileDrag = (e) => !!e.dataTransfer?.types?.includes("Files");
+    const isFileDrag = (e) => {
+      const types = e.dataTransfer?.types;
+      return !!(types?.includes("Files") || types?.includes("text/uri-list"));
+    };
     // dragenter/dragleave fire for every child element and are unreliable on
     // Linux (relatedTarget is often null), which made the overlay flicker or
     // stick. Instead the highlight stays on while dragover keeps arriving
@@ -924,8 +941,8 @@ window.SFTP = {
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
       touch(e);
     };
-    zone.addEventListener("dragenter", onOver);
-    zone.addEventListener("dragover", onOver);
+    zone.addEventListener("dragenter", onOver, true);
+    zone.addEventListener("dragover", onOver, true);
     zone.addEventListener("dragleave", (e) => {
       if (!isFileDrag(e)) return;
       // Moving between children fires dragenter(child) then dragleave(parent);
@@ -960,7 +977,7 @@ window.SFTP = {
       } catch (err) {
         toast(err?.message || "Upload failed", "error");
       }
-    });
+    }, true);
   },
 
   async _loadDir() {
@@ -1139,72 +1156,74 @@ window.SFTP = {
     return this.downloadRemote(id, remotePath, !!isDirectory);
   },
 
-  async downloadRemote(id, remotePath, isDirectory) {
-    if (!id) return;
+  downloadRemote(id, remotePath, isDirectory) {
+    return this._downloadRemoteItems(id, [{ path: remotePath, isDirectory }]);
+  },
+
+  downloadSelected(scope = "browser") {
+    const id = document.getElementById(scope === "terminal" ? "sftp-term-conn-id" : "sftp-browser-conn-id")?.value;
+    const selected = this._remoteSelections.filter((item) => item.scope === scope);
+    if (!selected.length) return toast("Select at least one file or folder", "warn");
+    return this._downloadRemoteItems(id, selected);
+  },
+
+  async _downloadRemoteItems(id, items) {
+    if (!id) return toast("Not connected", "warn");
     if (this._xferBusy || this._xferPreparing) return toast("A transfer is already in progress", "warn");
-    const localDir = await api.openFileDialog({ properties: ["openDirectory"] });
-    if (!localDir) return;
-    const name = remotePath.split("/").pop();
-    const dest = localDir.replace(/[\\/]+$/, "") + "/" + name;
-    const localInfo = await api.sftpStatLocal(dest);
-    if (localInfo.exists) {
-      const message = isDirectory
-        ? `"${name}" folder already exists locally.\n\nMerge contents? Existing files inside will be overwritten.`
-        : `"${name}" already exists locally (${this._fmtSize(localInfo.size)}).\n\nOverwrite?`;
-      if (!confirm(message)) return;
-    }
-    this._xferDirection = "download";
-    this._xferReset();
-    this._xferShow(true);
-    this._xferBusy = true;
-    this._xferConnId = id;
-    this._xferOnDone = null;
-    this._xferSetBusy(true);
-    this._xferSetMeta(isDirectory ? "Scanning folder..." : "Preparing download...", "0 / 0", 0);
+    this._xferPreparing = true;
     try {
-      const result = await api.sftpDownloadBatch(id, [{ remotePath, localPath: dest, isDirectory: !!isDirectory, name }]);
+      const localDir = await api.openFileDialog({ properties: ["openDirectory", "createDirectory"], title: "Choose download folder" });
+      if (!localDir) return;
+      const jobs = [];
+      for (const item of items) {
+        const name = (item.operationPath || item.path).replace(/\/+$/, "").split("/").pop();
+        if (!name) {
+          toast("Select a named file or folder to download", "warn");
+          continue;
+        }
+        const dest = localDir.replace(/[\\/]+$/, "") + "/" + name;
+        const localInfo = await api.sftpStatLocal(dest);
+        if (localInfo.exists) {
+          if (localInfo.isDirectory !== !!item.isDirectory) {
+            toast(`Cannot download "${name}": a different item type exists locally`, "error");
+            continue;
+          }
+          const message = item.isDirectory
+            ? `"${name}" folder already exists locally.\n\nMerge contents? Existing files inside will be overwritten.`
+            : `"${name}" already exists locally (${this._fmtSize(localInfo.size)}).\n\nOverwrite?`;
+          if (!confirm(message)) continue;
+        }
+        jobs.push({ remotePath: item.path, localPath: dest, isDirectory: !!item.isDirectory, name });
+      }
+      if (!jobs.length) return;
+      this._xferDirection = "download";
+      this._xferReset();
+      this._xferDownloadDir = localDir;
+      this._xferShow(true);
+      this._xferBusy = true;
+      this._xferConnId = id;
+      this._xferOnDone = null;
+      this._xferSetBusy(true);
+      this._xferSetMeta(jobs.some(item => item.isDirectory) ? "Scanning folder..." : "Preparing download...", "0 / 0", 0);
+
+      const result = await api.sftpDownloadBatch(id, jobs);
+      this._xferDownloadReady = !!result.success || result.downloaded > 0;
+      if (result.skippedLinks) toast(`Skipped ${result.skippedLinks} directory link(s) during download`, "warn", 6000);
       const downloaded = result.downloaded || 0;
       const failed = result.failed || 0;
       if (result.cancelled) toast("Download stopped", "warn");
       else if (result.disconnect) toast("Connection lost during download", "error");
-      else if (downloaded && !failed) toast(`Downloaded ${downloaded} file(s)`, "success");
+      else if (result.success && !failed) toast(`Downloaded ${downloaded} file(s)`, "success");
       else if (downloaded) toast(`Downloaded ${downloaded} file(s), ${failed} failed`, "warn");
-      else toast(result.message || "Download failed", "error");
+      else {
+        this._xferSetMeta(result.message || "Download failed", null, null);
+        toast(result.message || "Download failed", "error");
+      }
+    } catch (error) {
+      if (this._xferBusy) this._xferSetMeta("Download failed", null, null);
+      toast(error.message || "Download failed", "error", 6000);
     } finally {
-      this._xferBusy = false;
-      this._xferSetBusy(false);
-      this._drainUploadQueue();
-    }
-  },
-
-  async downloadSelected(scope = "browser") {
-    const id = document.getElementById(scope === "terminal" ? "sftp-term-conn-id" : "sftp-browser-conn-id")?.value;
-    const selected = this._remoteSelections.filter((item) => item.scope === scope);
-    if (!id || !selected.length) return toast("Select at least one file or folder", "warn");
-    if (this._xferBusy || this._xferPreparing) return toast("A transfer is already in progress", "warn");
-    const localDir = await api.openFileDialog({ properties: ["openDirectory"] });
-    if (!localDir) return;
-    const jobs = [];
-    for (const item of selected) {
-      const name = (item.operationPath || item.path).split("/").pop();
-      const dest = localDir.replace(/[\\/]+$/, "") + "/" + name;
-      const localInfo = await api.sftpStatLocal(dest);
-      if (localInfo.exists && !confirm(`"${name}" already exists locally.\n\nOverwrite or merge it?`)) continue;
-      jobs.push({ remotePath: item.path, localPath: dest, isDirectory: item.isDirectory, name });
-    }
-    if (!jobs.length) return;
-    this._xferDirection = "download";
-    this._xferReset();
-    this._xferShow(true);
-    this._xferBusy = true;
-    this._xferConnId = id;
-    this._xferOnDone = null;
-    this._xferSetBusy(true);
-    try {
-      const result = await api.sftpDownloadBatch(id, jobs);
-      if (result.downloaded && !result.failed) toast(`Downloaded ${result.downloaded} file(s)`, "success");
-      else toast(result.message || `Downloaded ${result.downloaded || 0} file(s)`, result.downloaded ? "warn" : "error");
-    } finally {
+      this._xferPreparing = false;
       this._xferBusy = false;
       this._xferSetBusy(false);
       this._drainUploadQueue();
@@ -1240,6 +1259,9 @@ window.SFTP = {
     this._xferPreparing = true;
     try {
       await this._runUpload(id, paths, remoteDir, onDone);
+    } catch (error) {
+      this._xferSetMeta("Upload failed", null, null);
+      toast(error.message || "Upload failed", "error", 6000);
     } finally {
       this._xferPreparing = false;
       this._xferBusy = false;
@@ -1320,10 +1342,13 @@ window.SFTP = {
     const failed = result.failed || 0;
     if (result.cancelled) toast("Upload stopped", "warn");
     else if (result.disconnect) toast("Connection lost during upload. Failed files can be retried.", "error", 6000);
-    else if (uploaded && !failed) toast(`Uploaded ${uploaded} file(s)`, "success");
+    else if (result.success && !failed) toast(`Uploaded ${uploaded} file(s)`, "success");
     else if (uploaded) toast(`Uploaded ${uploaded} file(s), ${failed} failed. Use "Retry all" in the transfer panel.`, "warn", 6000);
-    else toast(result.message || "Upload failed", "error");
-    if (uploaded > 0 && onDone) await onDone();
+    else {
+      this._xferSetMeta(result.message || "Upload failed", null, null);
+      toast(result.message || "Upload failed", "error");
+    }
+    if ((result.success || uploaded > 0) && onDone) await onDone();
   },
 
   _drainUploadQueue() {
@@ -1424,6 +1449,7 @@ window.SFTP = {
       if (downloads.length) {
         const r = await api.sftpDownloadBatch(id, downloads.map(({ index, job }) => ({ ...job, index, isDirectory: false })), { retry: true });
         ok += r.downloaded || 0;
+        this._xferDownloadReady ||= r.downloaded > 0;
         disconnect ||= !!r.disconnect;
       }
       const left = this._xferRetryable().length;
@@ -1486,6 +1512,7 @@ window.SFTP = {
     bar.className = "sftp-xfer-bulk";
     bar.style.display = "none";
     bar.innerHTML = `
+      <button type="button" class="btn btn-ghost btn-xs" data-xfer-open-folder onclick="SFTP.openDownloadFolder()"><i class="fas fa-folder-open"></i> Open folder</button>
       <span class="sftp-xfer-bulk-msg"><i class="fas fa-exclamation-triangle"></i> <span data-xfer-fail-count>0</span> failed</span>
       <button type="button" class="btn btn-ghost btn-xs" data-xfer-filter onclick="SFTP.toggleFailedOnly()" title="Show only failed files"><i class="fas fa-filter"></i> <span>Failed only</span></button>
       <button type="button" class="btn btn-primary btn-xs" data-xfer-retry-all onclick="SFTP.retryAllFailed()" title="Retry every failed file"><i class="fas fa-redo"></i> Retry all</button>
@@ -1502,7 +1529,9 @@ window.SFTP = {
       const bar = root.querySelector(".sftp-xfer-bulk");
       if (!bar) return;
       const hasRows = !!root.querySelector(".sftp-xfer-row");
-      bar.style.display = !busy && hasRows ? "" : "none";
+      const canOpen = this._xferDirection === "download" && this._xferDownloadReady && this._xferDownloadDir;
+      bar.style.display = !busy && (hasRows || canOpen) ? "" : "none";
+      bar.querySelector("[data-xfer-open-folder]").style.display = canOpen ? "" : "none";
       const msg = bar.querySelector(".sftp-xfer-bulk-msg");
       if (msg) msg.style.display = hardFailed ? "" : "none";
       const count = bar.querySelector("[data-xfer-fail-count]");
@@ -1522,7 +1551,19 @@ window.SFTP = {
     });
   },
 
+  async openDownloadFolder() {
+    if (!this._xferDownloadDir || !this._xferDownloadReady) return;
+    try {
+      const result = await api.openFolder(this._xferDownloadDir);
+      if (!result.success) toast(result.message || "Could not open download folder", "error");
+    } catch (error) {
+      toast(error.message || "Could not open download folder", "error");
+    }
+  },
+
   _xferReset() {
+    this._xferDownloadDir = null;
+    this._xferDownloadReady = false;
     this._xfer = { total: 0 };
     this._xferFiles = {};
     this._xferState = {};
@@ -1659,6 +1700,10 @@ window.SFTP = {
         name: msg.name,
         direction: this._xferDirection,
       };
+    }
+    if (msg.type === "scan") {
+      this._xferSetMeta(`Scanning folder · ${msg.total || 0} file(s) found`, "Scanning", 0);
+      this._xferEls("current").forEach((el) => { el.textContent = msg.name || ""; });
     }
     if (msg.type === "batch-start") {
       this._xfer = { total: msg.total || 0 };
@@ -2003,7 +2048,9 @@ window.SFTP = {
   async editFileFor(id, remotePath) {
     const fileName = remotePath.split("/").pop();
     toast("Loading " + fileName + "...", "info");
-    const r = await api.sftpReadFile(id, remotePath);
+    let r;
+    try { r = await api.sftpReadFile(id, remotePath); }
+    catch (error) { r = { success: false, message: error.message }; }
     if (!r.success) { toast("Cannot read file: " + r.message, "error"); return; }
 
     document.getElementById("sftp-editor-conn-id").value = id;
@@ -2049,11 +2096,28 @@ window.SFTP = {
 
   async openExternal(remotePath) {
     const id = document.getElementById("sftp-browser-conn-id").value;
-    const fileName = remotePath.split("/").pop();
-    toast(`Opening ${fileName} in external editor...`, "info");
-    const r = await api.sftpOpenExternal(id, remotePath);
-    if (r.success) toast(r.message, "success");
-    else toast("Failed: " + r.message, "error");
+    return this._openExternalEditor(id, remotePath);
+  },
+
+  _onExternalSave(data) {
+    toast(data.success === false ? `Could not save ${data.file}: ${data.message}` : `${data.file} saved to server!`, data.success === false ? "error" : "success", 6000);
+  },
+
+  async _openExternalEditor(id, remotePath, chooseApplication = false) {
+    if (!id) return toast("Not connected", "warn");
+    if (this._xferBusy || this._xferPreparing) return toast("Wait for the current transfer to finish", "warn");
+    try {
+      const editorPath = chooseApplication ? await api.openFileDialog({
+        properties: ["openFile"],
+        title: "Choose an application to edit this file",
+      }) : undefined;
+      if (chooseApplication && !editorPath) return;
+      toast(`Opening ${remotePath.split("/").pop()} in external editor...`, "info");
+      const result = await api.sftpOpenExternal(id, remotePath, editorPath);
+      toast(result.success ? result.message : "Open failed: " + result.message, result.success ? "success" : "error", 6000);
+    } catch (error) {
+      toast("Open failed: " + error.message, "error", 6000);
+    }
   },
 
   async saveFileEdit(closeAfterSave = false) {
@@ -2146,17 +2210,9 @@ window.SFTP = {
   contextEdit(encodedPath) { return this.editFile(decodeURIComponent(encodedPath)); },
   contextOpenExternal(encodedPath) { return this.openExternal(decodeURIComponent(encodedPath)); },
 
-  async contextOpenWith(encodedPath) {
-    const remotePath = decodeURIComponent(encodedPath);
-    const editorPath = await api.openFileDialog({
-      properties: ["openFile"],
-      title: "Choose an application to edit this file",
-    });
-    if (!editorPath) return;
+  contextOpenWith(encodedPath) {
     const id = document.getElementById("sftp-browser-conn-id").value;
-    const result = await api.sftpOpenExternal(id, remotePath, editorPath);
-    if (result.success) toast(result.message, "success");
-    else toast("Open failed: " + result.message, "error");
+    return this._openExternalEditor(id, decodeURIComponent(encodedPath), true);
   },
 
   contextNewFile() { this.openRemoteCreate("browser", "file"); },
@@ -2839,20 +2895,14 @@ window.SFTP = {
     return this.downloadRemote(id, decodeURIComponent(encodedPath), !!isDirectory);
   },
 
-  async termContextOpenExternal(encodedPath) {
+  termContextOpenExternal(encodedPath) {
     const id = document.getElementById("sftp-term-conn-id").value;
-    const result = await api.sftpOpenExternal(id, decodeURIComponent(encodedPath));
-    if (result.success) toast(result.message, "success");
-    else toast("Open failed: " + result.message, "error");
+    return this._openExternalEditor(id, decodeURIComponent(encodedPath));
   },
 
-  async termContextOpenWith(encodedPath) {
-    const editorPath = await api.openFileDialog({ properties: ["openFile"], title: "Choose an application to edit this file" });
-    if (!editorPath) return;
+  termContextOpenWith(encodedPath) {
     const id = document.getElementById("sftp-term-conn-id").value;
-    const result = await api.sftpOpenExternal(id, decodeURIComponent(encodedPath), editorPath);
-    if (result.success) toast(result.message, "success");
-    else toast("Open failed: " + result.message, "error");
+    return this._openExternalEditor(id, decodeURIComponent(encodedPath), true);
   },
 
   termContextNewFile() { this.openRemoteCreate("terminal", "file"); },

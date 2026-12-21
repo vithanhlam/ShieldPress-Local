@@ -171,9 +171,9 @@ function register(ipcMain, shell, dialog) {
   ipcMain.handle("ai-access-resolve-pending", (_e, data) => aiGateway.resolveApproval(data?.id, data?.approved === true));
 
   ipcMain.handle("open-file-dialog", async (e, opts) => {
-    const { mainWindow } = global.STATE;
+    const parent = require("electron").BrowserWindow.fromWebContents(e.sender) || global.STATE.mainWindow;
     const result = await dialog.showOpenDialog(
-      mainWindow,
+      parent,
       opts || { properties: ["openFile"] },
     );
     if (result.canceled) return null;
@@ -484,9 +484,9 @@ function register(ipcMain, shell, dialog) {
   ipcMain.handle("get-data-dir", () => global.CONST.DATA_DIR);
   ipcMain.handle("get-bin-dir", () => global.CONST.BIN_DIR);
 
-  ipcMain.handle("open-folder", (e, p) => {
-    shell.openPath(p);
-    return { success: true };
+  ipcMain.handle("open-folder", async (e, p) => {
+    const message = await shell.openPath(path.normalize(p));
+    return { success: !message, message };
   });
   ipcMain.handle("reveal-path", (_e, p) => {
     shell.showItemInFolder(p);
@@ -663,7 +663,7 @@ function register(ipcMain, shell, dialog) {
       else e.sender.send("sftp-progress", msg);
     } catch {}
     const win = global.STATE.mainWindow?.webContents;
-    if (!win || win.isDestroyed()) return;
+    if (!win || win.isDestroyed() || win.id === e.sender.id) return;
     if (msg && typeof msg === "object") win.send("sftp-upload-progress", msg);
     else win.send("sftp-progress", msg);
   };

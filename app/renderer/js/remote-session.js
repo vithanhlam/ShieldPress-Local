@@ -14,6 +14,11 @@
   else icon.className = "fas fa-folder-open";
 
   ContextMenu.init();
+  if (api.platform === "win32") {
+    document.querySelectorAll(".sftp-drop-hint").forEach((hint) => {
+      hint.textContent = "If Windows blocks drag and drop, use Upload File or Upload Folder.";
+    });
+  }
 
   const status = document.getElementById("remote-status");
   SFTP._sessionMode = true;
@@ -25,7 +30,7 @@
   if (!SFTP._listening) {
     SFTP._listening = true;
     api.onSftpUploadProgress((msg) => SFTP._onUploadProgress(msg));
-    api.onSftpExternalSave((data) => toast(`${data.file} saved to server!`, "success"));
+    api.onSftpExternalSave((data) => SFTP._onExternalSave(data));
     api.onSftpShellData(({ id, data }) => {
       if (id === SFTP._activeShellId && SFTP._xterm) {
         SFTP._xterm.write(data, () => api.sftpShellAck(id));

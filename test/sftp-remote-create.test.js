@@ -148,3 +148,47 @@ test("joins nested download paths under the chosen local folder", () => {
   );
   assert.equal(__test.joinLocalDownloadPath("/tmp/out/theme", ""), "/tmp/out/theme");
 });
+
+test("external editor uses a Windows-compatible temporary directory for session IDs", () => {
+  const path = require("node:path");
+  const first = __test.externalEditPath("sftp:connection:session", "/site/index.php");
+  assert.equal(path.basename(first), "index.php");
+  assert.match(path.basename(path.dirname(first)), /^[0-9a-f]{64}$/);
+  assert.equal(__test.externalEditPath("sftp:connection:session", "/site/index.php"), first);
+  assert.notEqual(__test.externalEditPath("sftp:connection:session", "/other/index.php"), first);
+});
+
+test("collects nested empty directories for folder uploads", async () => {
+  const fs = require("fs-extra");
+  const os = require("node:os");
+  const path = require("node:path");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "shieldpress-empty-upload-"));
+  try {
+    await fs.ensureDir(path.join(root, "empty", "nested"));
+    const directories = [];
+    assert.deepEqual(await __test.collectLocalFiles(root, directories), []);
+    assert.deepEqual(directories, ["empty", "empty/nested"]);
+  } finally {
+    await fs.remove(root);
+  }
+});
+
+test("serializes FTP commands and continues after an operation fails", async () => {
+  const connection = { client: {} };
+  const events = [];
+  let finish;
+  const first = __test.withFtpClient(connection, async () => {
+    events.push("start upload");
+    await new Promise(resolve => { finish = resolve; });
+    events.push("end upload");
+    throw new Error("transfer failed");
+  });
+  const rejected = assert.rejects(first, /transfer failed/);
+  const second = __test.withFtpClient(connection, async () => events.push("list remote"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["start upload"]);
+  finish();
+  await rejected;
+  await second;
+  assert.deepEqual(events, ["start upload", "end upload", "list remote"]);
+});
